@@ -93,3 +93,6 @@ node --check app/static/app.js
 ```
 
 CI prüft SQLite, PostgreSQL, Containerstart und Cloud-Konfiguration.
+
+### Sprachdialog: Korrekturen und Varianten
+Bei laufender Variantenwahl haben bereits angebotene Artikel Vorrang, wenn eine verkürzte Produktbezeichnung mit Größe erneut genannt wird. Der Agent liest eindeutig auflösbare Größen-/Waschgang-Slugs verständlich vor, ohne die originalen Artikelbezeichnungen zu ändern. Während der Adressbestätigung werden unerkannte Äußerungen nicht als Ortskorrektur gespeichert; eine explizite Korrektur oder vollständige erneute Adressangabe ist erforderlich. Eine Notiz darf gemeinsam mit einem ausdrücklichen Ja in derselben Äußerung erfasst werden; ohne Ja bleibt die Notizfrage offen. Mehrdeutige Mengen, Namen und Adressen werden nicht erraten; es findet keine externe postalische Adressvalidierung statt. Versandkosten bleiben betriebsbezogen konfigurierbar.

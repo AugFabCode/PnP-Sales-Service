@@ -5,14 +5,14 @@ import unicodedata
 from .catalog import all_products, money
 from .billing import bill, minimum_message, bill_message, shipping_policy
 from .security import uid
-from .search import lookup, sizes, tokens, article_code, related_variant, Match, SIZE, product_measurements
+from .search import lookup, sizes, tokens, article_code, related_variant, Match, SIZE, product_measurements, spoken_product_name
 from .address import empty_address, format_address, parse_address, valid_address, capture_address, next_address_question, clean
 
 def norm(s):
     return " ".join(re.findall(r"\w+",unicodedata.normalize("NFKC",s).casefold()))
 
 YES={"ja","ja bitte","ja gerne","gerne"}
-NO={"nein","nein danke","keine weiteren","das war alles"}
+NO={"nein","nein danke","keine weiteren","das war alles","das ist alles","das wäre alles","das waere alles","das reicht","sonst nichts","nichts weiter","das ist alles danke","das war alles danke","mehr brauche ich nicht","keine weiteren produkte"}
 CONFIRM={"bestellung bestätigen","bestellung bestaetigen","verbindlich bestellen","ja bestellung bestätigen"}
 # Anchored follow-up grammar: a question referring to "das/dieses Produkt"
 # must not consume a new explicitly named product.
@@ -34,6 +34,7 @@ def match_products(message,products):
 
 def qty(message):
     t=norm(message)
+    t=re.sub(r"^(?:ich (?:hätte|haette|möchte|moechte|nehme|brauche)(?: gerne| gern| bitte)?|bitte) ","",t)
     if t in NUMBERS:return NUMBERS[t]
     m=re.fullmatch(r"(\d{1,3})(?: stück| stk| exemplare)?",t)
     if not m:
@@ -53,8 +54,8 @@ def summary(s,tenant):
         s["stage"]="more";s["quoted_bill"]=None;s["selected"]=None
         return problem
     s["quoted_bill"]=quote
-    lines="; ".join(f'{i["quantity"]} Stück {i["name"]} (Artikel {i["sku"]}) zu {money(i["price_cents"])}' for i in s["cart"])
-    return f'Ihre Bestellung: {lines}. {bill_message(quote)} Name: {s["customer_name"]}. Lieferadresse: {s["address"]}. Notiz: {s["notes"] or "keine"}. Ist alles richtig? Für Änderungen sagen Sie Name ändern, Adresse ändern oder Notiz ändern. Sagen Sie Bestellung bestätigen, um die Bestellung verbindlich aufzugeben.'
+    lines="; ".join(f'{i["quantity"]} Stück {i.get("spoken_name",i["name"])} (Artikel {i["sku"]}) zu {money(i["price_cents"])}' for i in s["cart"])
+    return f'Ihre Bestellung: {lines}. {bill_message(quote)} Name: {s["customer_name"]}. Lieferadresse: {s["address"]}. Notiz: {(s["notes"] or "keine").rstrip(".!?")}. Ist alles richtig? Für Änderungen sagen Sie Name ändern, Adresse ändern oder Notiz ändern. Sagen Sie Bestellung bestätigen, um die Bestellung verbindlich aufzugeben.'
 
 def note_question(s,tenant):
     s["stage"]="note_choice"
@@ -67,6 +68,23 @@ ADDRESS_FIELDS={
     "ort ändern":"city","stadt ändern":"city",
 }
 ADDRESS_COMMANDS={"adresse ändern","lieferadresse ändern"}|set(ADDRESS_FIELDS)
+NAME_COMMANDS={"name ändern","namen ändern","die name ändern","namä endan","namä enden","nam e inden","name enden","name aendern","namen aendern"}
+ADDRESS_ALIASES={"ort aendern":"ort ändern","stadt aendern":"stadt ändern","art ende erden":"ort ändern","art ändern":"ort ändern","ort enden":"ort ändern","ort endern":"ort ändern","plz aendern":"plz ändern","postleitzahl aendern":"postleitzahl ändern","adresse aendern":"adresse ändern","strasse aendern":"straße ändern"}
+
+
+def affirmative_note(raw):
+    # Explicit affirmative must be a separate leading word or trailing
+    # sentence. A bare wish without assent is still not recorded.
+    m=re.fullmatch(r"ja[ ,.:!]+(.+)",raw,re.I)
+    if not m:m=re.fullmatch(r"(.+?)[.!?,;]\s*ja[.!?]*",raw,re.I)
+    if not m:return None
+    note=m[1].strip()
+    if not note or norm(note) in YES|NO|CONFIRM or len(note)>500:return None
+    return note
+
+def record_note(s,tenant,note):
+    s["notes"]=note;s["notes_decided"]=True;s["stage"]="confirmation"
+    return summary(s,tenant)
 
 def address_edit_start(s,t,return_stage):
     current=parse_address(s["address"]) or empty_address()
@@ -89,6 +107,7 @@ def complete_address(s,tenant,stage):
 def address_turn(s,tenant,raw,t,stage):
     draft=s.get("address_draft") or empty_address()
     check=s.get("address_check","")
+    t=ADDRESS_ALIASES.get(t,t)
     if t in ADDRESS_COMMANDS:
         if t in ADDRESS_FIELDS:
             draft[ADDRESS_FIELDS[t]]=""
@@ -100,6 +119,12 @@ def address_turn(s,tenant,raw,t,stage):
         if t in NO:
             s["address_check"]="correction"
             return "Was möchten Sie korrigieren? Sagen Sie Straße ändern, Postleitzahl ändern oder Ort ändern."
+        # A confirmation is not a free-form city field. Noise or a misheard
+        # command must never replace a previously captured address.
+        if not parse_address(raw):
+            return "Ich konnte die Korrektur nicht eindeutig verstehen. Die vorgemerkte Adresse bleibt: "+format_address(draft)+". Bitte sagen Sie Ja, Nein oder ausdrücklich Ort ändern, Straße ändern oder Postleitzahl ändern."
+    if check=="correction" and not parse_address(raw):
+        return "Bitte wählen Sie zuerst, was Sie ändern möchten: Straße ändern, Postleitzahl ändern oder Ort ändern."
     was_partial=any(draft.values())
     draft=capture_address(draft,raw)
     s["address_draft"]=draft
@@ -119,10 +144,10 @@ def add_item(s,p,n):
     old=next((i for i in s["cart"] if i["sku"]==p["sku"]),None)
     if old and old["quantity"]+n>100:return "Maximal 100 Stück je Artikel. Bitte nennen Sie eine kleinere Anzahl."
     if old:
-        old.update(price_cents=p["price_cents"],name=p["name"],quantity=old["quantity"]+n)
-    else:s["cart"].append({k:p[k] for k in ("sku","name","price_cents")}|{"quantity":n})
+        old.update(price_cents=p["price_cents"],name=p["name"],spoken_name=spoken_product_name(p),quantity=old["quantity"]+n)
+    else:s["cart"].append({k:p[k] for k in ("sku","name","price_cents")}|{"quantity":n,"spoken_name":spoken_product_name(p)})
     s["stage"]="more"
-    return f'{n} Stück {p["name"]} vorgemerkt. Möchten Sie noch ein weiteres Produkt bestellen?'
+    return f'{n} Stück {spoken_product_name(p)} vorgemerkt. Möchten Sie noch ein weiteres Produkt bestellen?'
 
 def price_label(product):
     return money(product["price_cents"])+(" inklusive MwSt." if product.get("net_price_cents") is not None else "")
@@ -141,7 +166,7 @@ def read_information(s,text):
 
 def context_prompt(s):
     if s.get("product_choice"):return " Ist das das gewünschte Produkt? Bitte antworten Sie mit Ja oder Nein."
-    if s.get("product_options"):return " Welche Variante möchten Sie? Bitte nennen Sie den Namen oder die Artikelnummer."
+    if s.get("product_options"):return " Welche Variante möchten Sie? Bitte nennen Sie die Größe, den Namen oder die Artikelnummer."
     if s.get("variant_family"):return " Bitte nennen Sie die gewünschte Größe oder Variantenartikelnummer."
     if s["stage"]=="quantity":return " Wie viele Stück möchten Sie bestellen?"
     return " Sie können dieses Produkt bestellen oder ein anderes Produkt nennen."
@@ -174,7 +199,7 @@ def size_reply(s,p,products):
         return text+context_prompt(s)
     known=title_sizes(p)
     if known:
-        text=f'{p["name"]}: Laut Produktdaten: '+", ".join(known[k] for k in sorted(known))+"."
+        text=f'{spoken_product_name(p)}: Laut Produktdaten: '+", ".join(known[k] for k in sorted(known))+"."
     else:
         text=f'Für {p["name"]} ist keine eindeutige Größe im Artikelnamen hinterlegt.'
         described=described_pack_sizes(p)
@@ -211,7 +236,7 @@ def select_product(s,p):
     reset_variants(s)
     s["selected"]=p["sku"];s["last_product"]=p["sku"];s["stage"]="quantity"
     s["product_choice"]=None;s["product_options"]=[]
-    return f'{p["name"]}, Artikelnummer {p["sku"]}, Einzelpreis {price_label(p).rstrip(".")}. Wie viele Stück möchten Sie bestellen?'
+    return f'{spoken_product_name(p)}, Artikelnummer {p["sku"]}, Einzelpreis {price_label(p).rstrip(".")}. Wie viele Stück möchten Sie bestellen?'
 
 def information_reply(s,p,t):
     s["last_product"]=p["sku"]
@@ -226,7 +251,7 @@ def information_reply(s,p,t):
             result=("Der Nettopreis beträgt "+money(p["net_price_cents"])+" ohne MwSt." if p.get("net_price_cents") is not None else "Ein separater Nettopreis ist nicht hinterlegt.")
         else:result="Der Einzelpreis beträgt "+price_label(p).rstrip(".")+"."
     else:result=" ".join(x for x in (p["description"],p["additional_info"]) if x) or "Keine näheren Informationen hinterlegt."
-    return read_information(s,p["name"]+": "+result)
+    return read_information(s,spoken_product_name(p)+": "+result)
 
 def clear_selection(s):
     if s["stage"] not in {"confirmation","name","name_edit","address","address_edit","note_choice","note_text"}:
@@ -258,7 +283,7 @@ def respond(c,tenant,call,s,message,model_faq=None):
             for i in s["cart"]:
                 p=current[i["sku"]]
                 if (i["price_cents"],i["name"])!=(p["price_cents"],p["name"]):
-                    i.update(price_cents=p["price_cents"],name=p["name"]);changed=True
+                    i.update(price_cents=p["price_cents"],name=p["name"],spoken_name=spoken_product_name(p));changed=True
             quote=bill(s["cart"],tenant)
             if problem:=minimum_message(quote):
                 s["stage"]="more";s["quoted_bill"]=None;s["selected"]=None
@@ -271,14 +296,14 @@ def respond(c,tenant,call,s,message,model_faq=None):
             for i in s["cart"]:c.execute("INSERT INTO order_items VALUES (?,?,?,?,?)",(oid,i["sku"],i["name"],i["quantity"],i["price_cents"]))
             s.update(start_state()|{"turn":s["turn"],"last_reply":s["last_reply"]})
             return "Ihre Bestellung wurde verbindlich aufgenommen. Bestellnummer: "+oid[:8]+". Gesamtbetrag: "+money(quote["total_cents"])+". Vielen Dank!"
-        if t in {"name ändern","namen ändern","die name ändern","namä endan","namä enden"}:
+        if t in NAME_COMMANDS:
             s["stage"]="name_edit";return "Wie lautet der richtige Name?"
-        if t in ADDRESS_COMMANDS:return address_edit_start(s,t,"address_edit")
+        if ADDRESS_ALIASES.get(t,t) in ADDRESS_COMMANDS:return address_edit_start(s,ADDRESS_ALIASES.get(t,t),"address_edit")
         if t in {"notiz ändern","notiz hinzufügen"}:return note_question(s,tenant)
         if t in NO:return "Die Bestellung ist noch nicht abgeschickt. Sie können Name, Adresse oder Notiz ändern oder Bestellung abbrechen sagen."
     if stage in {"name","name_edit"}:
         name=re.sub(r"^(?:mein name ist|ich heiße|ich heisse|auf den namen)\s+","",raw,flags=re.I).strip(" .,!?:")
-        if not valid_name(name):return "Bitte nennen Sie Ihren Vor- und Nachnamen."
+        if not valid_name(name) or norm(name) in NAME_COMMANDS:return "Bitte nennen Sie Ihren Vor- und Nachnamen."
         s["customer_name"]=name
         if stage=="name_edit":s["stage"]="confirmation";return summary(s,tenant)
         s["stage"]="address";s["address_draft"]={};s["address_check"]="";return "Bitte nennen Sie zuerst Straße und Hausnummer. Sie können auch die vollständige Lieferadresse nennen."
@@ -287,11 +312,13 @@ def respond(c,tenant,call,s,message,model_faq=None):
     if stage=="note_choice":
         if t in ADDRESS_COMMANDS:return address_edit_start(s,t,"address")
         if t in YES:s["stage"]="note_text";return "Welche Zustellwünsche oder Sonderwünsche soll ich notieren?"
-        if t in NO:s["notes"]="";s["notes_decided"]=True;s["stage"]="confirmation";return summary(s,tenant)
+        if t in NO:return record_note(s,tenant,"")
+        if note:=affirmative_note(raw):return record_note(s,tenant,note)
         return "Bitte antworten Sie zuerst mit Ja oder Nein. "+tenant["note_prompt"]
     if stage=="note_text":
         if t in CONFIRM or t in YES or not t or len(raw)>500:return "Bitte nennen Sie den vollständigen Notiztext (maximal 500 Zeichen)."
-        s["notes"]=raw;s["notes_decided"]=True;s["stage"]="confirmation";return summary(s,tenant)
+        if t in NO:return record_note(s,tenant,"")
+        return record_note(s,tenant,raw)
     # Resolve a suggested product explicitly before taking any quantity.
     choice=s.get("product_choice")
     options=s.get("product_options",[])
@@ -337,10 +364,10 @@ def respond(c,tenant,call,s,message,model_faq=None):
                 p=variants[0]
                 clear_selection(s);reset_variants(s)
                 s["product_choice"]={"sku":p["sku"],"question":""}
-                return f'Meinen Sie {p["name"]}, Artikelnummer {p["sku"]}, für {price_label(p).rstrip(".")}? Bitte bestätigen Sie mit Ja oder Nein.'
+                return f'Meinen Sie {spoken_product_name(p)}, Artikelnummer {p["sku"]}, für {price_label(p).rstrip(".")}? Bitte bestätigen Sie mit Ja oder Nein.'
             if not variants:return "Diese Größe ist unter den vorgeschlagenen Varianten nicht hinterlegt. Bitte nennen Sie eine angebotene Größe oder Artikelnummer."
             s["product_options"]=[p["sku"] for p in variants]
-            return "Mehrere passende Varianten: "+"; ".join(p["name"]+" (Artikel "+p["sku"]+")" for p in variants)+". Welche Artikelnummer möchten Sie?"
+            return "Mehrere passende Varianten: "+"; ".join(spoken_product_name(p)+" (Artikel "+p["sku"]+")" for p in variants)+". Welche Artikelnummer möchten Sie?"
         # Ordinal selections refer only to the list actually read to the caller.
         ordinal={"erste":0,"die erste":0,"erster":0,"zweite":1,"die zweite":1,"zweiter":1,"dritte":2,"die dritte":2,"dritter":2,"vierte":3,"die vierte":3,"fünfte":4,"die fünfte":4}
         if t in ordinal and ordinal[t]<len(options):
@@ -348,6 +375,18 @@ def respond(c,tenant,call,s,message,model_faq=None):
             if p:return select_product(s,p)
         if t in YES or (qty(raw) and not any(norm(sku)==t for sku in options)):
             return "Bitte nennen Sie die gewünschte Variante oder Artikelnummer."
+        if sizes(raw) and tokens(raw):
+            global_match=lookup(raw,products)
+            if not global_match.missing_size:
+                within=[p for p in global_match.candidates if p["sku"] in options]
+                if len(within)==1:
+                    p=within[0]
+                    clear_selection(s);reset_variants(s)
+                    s["product_choice"]={"sku":p["sku"],"question":""}
+                    return f'Meinen Sie {spoken_product_name(p)}, Artikelnummer {p["sku"]}, für {price_label(p).rstrip(".")}? Bitte bestätigen Sie mit Ja oder Nein.'
+                if within:
+                    s["product_options"]=[p["sku"] for p in within]
+                    return "Mehrere passende Varianten: "+"; ".join(spoken_product_name(p)+" (Artikel "+p["sku"]+")" for p in within)+". Welche Artikelnummer möchten Sie?"
         s["product_options"]=[]
     # Quantity is only interpreted against a product already selected explicitly.
     if stage=="quantity" and selected and (n:=qty(raw)) and not choice and not options:
@@ -398,13 +437,13 @@ def respond(c,tenant,call,s,message,model_faq=None):
         s["last_product"]=None
         shown=matched[:5]
         if stage!="confirmation" and not is_info:s["product_options"]=[p["sku"] for p in shown]
-        return "Mehrere passende Produkte: "+"; ".join(p["name"]+" (Artikel "+p["sku"]+")" for p in shown)+". Welche Variante meinen Sie? Bitte nennen Sie den Namen oder die Artikelnummer."
+        return "Mehrere passende Produkte: "+"; ".join(spoken_product_name(p)+" (Artikel "+p["sku"]+")" for p in shown)+". Welche Variante meinen Sie? Bitte nennen Sie die Größe, den Namen oder die Artikelnummer."
     if matched and match.approximate:
         p=matched[0]
         if stage=="confirmation" and not is_info:return "Bitte bestätigen oder korrigieren Sie Ihre Bestellung. "+summary(s,tenant)
         clear_selection(s);s["last_product"]=None
         s["product_choice"]={"sku":p["sku"],"question":t if is_info else ""}
-        return f'Meinen Sie {p["name"]}, Artikelnummer {p["sku"]}? Bitte bestätigen Sie mit Ja oder Nein.'
+        return f'Meinen Sie {spoken_product_name(p)}, Artikelnummer {p["sku"]}? Bitte bestätigen Sie mit Ja oder Nein.'
     if is_info and matched:return information_reply(s,matched[0],t)
     if stage=="confirmation":return "Bitte bestätigen oder korrigieren Sie Ihre Bestellung. "+summary(s,tenant)
     if (stage=="more" and t in NO) or (stage in {"product","more"} and s["cart"] and t in {"zur kasse","fertig","bestellung abschließen"}):

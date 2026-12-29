@@ -76,6 +76,74 @@ class VariantExportTest(unittest.TestCase):
                 self.assertEqual(order["items"][0]["sku"],"21015")
                 self.assertEqual(order["total_cents"],7980)
 
+class SpokenCheckoutTest(unittest.TestCase):
+    def test_two_voice_checkouts_with_context(self):
+        catalog="Produktname;Artikelnummer;Preis;Beschreibung;Zusaetzliche_Informationen\n"+ "\n".join([
+            "Reinmacher Classic Alltemperaturwaschmittel - 08-kg-10-wg;21001;3,30;800 g = 10 WG;",
+            "Reinmacher Classic Alltemperaturwaschmittel - 15_kg_-_187_wg;21015;39,90;15 kg = ca. 187 Waschgänge;",
+            "Reinmacher Classic Alltemperaturwaschmittel - 6-kg-75-wg;21006;18,90;6 kg = ca. 75 Waschgänge;",
+            "Reinmacher Color Pulver - 15-kg-133-wg;21215;40,00;15 kg = ca. 133 Waschgänge;",
+            "Reinmacher Spezial Alltemperaturwaschmittel 15 kg;21150;45,00;Beispiel;",
+        ])+"\n"
+        with tempfile.TemporaryDirectory() as temp,patch.dict(os.environ,{"APP_ENV":"local","PHONE_PROVIDER":"demo","SIGNUP_TOKEN":"","OGA_BASE_URL":""}):
+            with TestClient(create_app(os.getenv("TEST_DATABASE_URL") or "sqlite:///"+temp+"/sales.db")) as c:
+                r=c.post("/api/register",json={"name":"Test","email":os.urandom(8).hex()+"@example.test","password":"testpasswd123"})
+                h={"X-CSRF-Token":r.json()["csrf"]}
+                c.post("/api/settings",headers=h,json={"name":"Test","shipping_fee_cents":600,"free_shipping_from_cents":7000})
+                r=c.post("/api/catalog/import",headers=h,files={"file":("variants.csv",catalog.encode(),"text/csv")})
+                self.assertEqual(r.json()["imported"],5)
+                cid=c.post("/api/test-calls",headers=h).json()["id"]
+                def chat(text):return c.post(f"/api/test-calls/{cid}/message",headers=h,json={"message":text}).json()
+                r=chat("Rainmacher Classic")
+                self.assertIn("800 g, 10 Waschgänge",r["reply"])
+                self.assertNotIn("08-kg",r["reply"])
+                r=chat("Rehnmacher 15 Kilogramm")
+                self.assertIn("21015",r["reply"])
+                self.assertNotIn("21215",r["reply"])
+                self.assertNotIn("21150",r["reply"])
+                self.assertIn("Ja oder Nein",r["reply"])
+                self.assertIn("39,90 Euro",chat("21.015")["reply"])
+                self.assertIn("10 Stück",chat("Zehn Stück")["reply"])
+                self.assertIn("Namen",chat("Das ist alles.")["reply"])
+                chat("Anna Huber")
+                self.assertIn("Postleitzahl 9020",chat("Musterstraße 18, 90, 20")["reply"])
+                self.assertIn("Klagenfood",chat("Klagenfood")["reply"])
+                for noise in ("What in them?","What in done?"):
+                    r=chat(noise)
+                    self.assertIn("Klagenfood",r["reply"])
+                    self.assertNotIn("9020 What",r["reply"])
+                    self.assertEqual(r["note_stage"],"address_confirmation")
+                self.assertIn("Wie lautet der Ort",chat("Art Ende Erden.")["reply"])
+                self.assertIn("9020 Klagenfurt",chat("Klagenfurt")["reply"])
+                chat("Ja.")
+                self.assertEqual(chat("Vor Tür 1 abstellen.")["note_stage"],"choice")
+                r=chat("Ja, vor Tür 1 abstellen.")
+                self.assertIn("Notiz: vor Tür 1 abstellen.",r["reply"])
+                self.assertNotIn("abstellen..",r["reply"])
+                self.assertIn("399,00 Euro",r["reply"])
+                self.assertIn("richtige Name",chat("Nam-e Inden")["reply"])
+                self.assertIn("Anna Muster",chat("Anna Muster")["reply"])
+                self.assertIn("verbindlich",chat("Bestellung bestätigen.")["reply"])
+                cid=c.post("/api/test-calls",headers=h).json()["id"]
+                chat("Reinmacher Classic")
+                self.assertIn("800 g",chat("21.001")["reply"])
+                self.assertIn("Bitte nennen Sie eine Anzahl",chat("Ich hätte getraut.")["reply"])
+                self.assertIn("800 g = 10 WG",chat("Ich hätte gerne eine Produktbeschreibung.")["reply"])
+                self.assertIn("10 Stück",chat("Ich hätte gerne zehn Stück")["reply"])
+                for text in ("Nein","Max Muster","Musterstraße 7, 90-20 Klagenfurt","Ja"):chat(text)
+                r=chat("Am Briefkasten abstellen. Ja.")
+                self.assertIn("Notiz: Am Briefkasten abstellen.",r["reply"])
+                self.assertIn("Versandkosten: 6,00 Euro",r["reply"])
+                self.assertIn("Gesamtbetrag: 39,00 Euro",r["reply"])
+                chat("Bestellung bestätigen")
+                orders=c.get("/api/dashboard").json()["orders"]
+                by_sku={o["items"][0]["sku"]:o for o in orders}
+                self.assertEqual(by_sku["21015"]["total_cents"],39900)
+                self.assertEqual(by_sku["21001"]["total_cents"],3900)
+                self.assertEqual(by_sku["21015"]["address"],"Musterstraße 18, 9020 Klagenfurt")
+                self.assertEqual(by_sku["21015"]["customer_name"],"Anna Muster")
+                self.assertIn("15_kg_-_187_wg",by_sku["21015"]["items"][0]["name"])
+
 class SearchFlowTest(unittest.TestCase):
     def test_size_question_preserves_unconfirmed_and_selected_product(self):
         with tempfile.TemporaryDirectory() as temp,patch.dict(os.environ,{"APP_ENV":"local","PHONE_PROVIDER":"demo","SIGNUP_TOKEN":"","OGA_BASE_URL":""}):

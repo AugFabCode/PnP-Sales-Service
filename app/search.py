@@ -51,11 +51,23 @@ def product_measurements(product):
             if set(stated)=={wanted}:result[wanted]=stated[wanted]
     return result
 
+def spoken_product_name(product):
+    """Render a known package slug naturally; keep original catalog data."""
+    name=product["name"]
+    if " - " not in name:return name
+    base,slug=name.rsplit(" - ",1)
+    normalized=re.sub(r"[_-]+"," ",slug).strip()
+    m=re.fullmatch(r"\d+(?:[.,]\d+)? (?:kg|g|l|ml|m|cm|mm)(?: (\d+) wg)?",normalized,re.I)
+    measurements=product_measurements(product)
+    if not m or len(measurements)!=1:return name
+    label=next(iter(measurements.values()))
+    return f"{base}, {label}"+(f", {m[1]} Waschgänge" if m[1] else "")
+
 def tokens(text):
     # Measurement is compared separately. Numerals such as 4/5-Naht remain.
     subject=normalize(SIZE.sub(" ",text).replace("_"," "))
     # Common STT segmentations/spellings; apply equally to catalog and query.
-    subject=re.sub(r"\b(?:rein|rhein|rain)\s*(?:macher|machen)\b","reinmacher",subject)
+    subject=re.sub(r"\b(?:rein|rhein|rain|rehn)\s*(?:macher|machen)\b","reinmacher",subject)
     words=subject.split()
     return [fold(ALIASES.get(w,w)) for w in words if w not in STOP and fold(w) not in STOP]
 
