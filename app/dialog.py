@@ -5,7 +5,7 @@ import unicodedata
 from .catalog import all_products, money
 from .billing import bill, minimum_message, bill_message, shipping_policy
 from .security import uid
-from .search import lookup, sizes, tokens, article_code, related_variant, Match
+from .search import lookup, sizes, tokens, article_code, related_variant, Match, SIZE
 from .address import empty_address, format_address, parse_address, valid_address, capture_address, next_address_question, clean
 
 def norm(s):
@@ -14,6 +14,10 @@ def norm(s):
 YES={"ja","ja bitte","ja gerne","gerne"}
 NO={"nein","nein danke","keine weiteren","das war alles"}
 CONFIRM={"bestellung bestätigen","bestellung bestaetigen","verbindlich bestellen","ja bestellung bestätigen"}
+# Anchored follow-up grammar: a question referring to "das/dieses Produkt"
+# must not consume a new explicitly named product.
+SIZE_QUESTION=re.compile(r"(?:(?:bitte|können sie mir sagen|ich möchte wissen) )?(?:(?:welche|in welchen|in welcher|was für eine) (?:packungs|gebinde)?grö(?:ße|ßen|sse|ssen)(?: (?:ist das|hat das|hat es|hat dieses produkt|gibt es|gibt es davon|sind verfügbar|ist verfügbar|gibt es das|haben sie|ist das produkt))?|wie (?:groß|gross|schwer) ist (?:das|es|dieses produkt)|(?:welche|wie viele) (?:packungsgrößen|gebinde|größen|kilogramm|kilo|liter)(?: (?:gibt es|hat das|sind das|sind enthalten|hat es))?|(?:packungsgröße|gebindegröße|größe|größen)(?: bitte)?)(?: bitte)?")
+CONTEXT_INFO=re.compile(r"(?:(?:bitte|können sie mir|kannst du mir|lesen sie mir|nennen sie mir|ich möchte|ich hätte gerne|gibt es|was sind|wie lautet) )?(?:(?:die|den|eine|mehr|weitere|zusätzliche) )*(?:produktbeschreibung|beschreibung|informationen?|zusatzinformationen?|details|preis|nettopreis|bruttopreis|netto|brutto|preis ohne mwst|preis mit mwst)(?: (?:bitte|vorlesen|nennen|wissen|dazu|zu diesem produkt|zu dem produkt|darüber))*|(?:was|wie viel|wieviel) kostet (?:das|es|dieses produkt)|was ist das|was enthält (?:das|es|dieses produkt)")
 INFO=re.compile(r"\b((?:produkt)?beschreibung|(?:produkt|zusatz)?informationen?|details|preis|nettopreis|bruttopreis|netto|brutto|mwst|kostet|kosten|teuer|was ist|was enthält|erzählen|vorlesen)\b")
 NUMBERS={"ein":1,"eins":1,"eine":1,"einen":1,"zwei":2,"drei":3,"vier":4,"fünf":5,"sechs":6,"sieben":7,"acht":8,"neun":9,"zehn":10,"elf":11,"zwölf":12}
 
@@ -128,18 +132,58 @@ def read_information(s,text):
     # safely below the existing OGA TTS limit rather than silently truncating.
     if len(text)<=1800:
         s["info_remainder"]=""
-        suffix=" Wie viele Stück möchten Sie bestellen?" if s["stage"]=="quantity" else " Sie können dieses Produkt bestellen oder ein anderes Produkt nennen."
+        suffix=context_prompt(s)
         return text+suffix
     boundary=text.rfind(" ",0,1800)
     if boundary<500:boundary=1800
     s["info_remainder"]=text[boundary:].lstrip()
     return text[:boundary]+" … Sagen Sie weiterlesen für den nächsten Abschnitt."
 
+def context_prompt(s):
+    if s.get("product_choice"):return " Ist das das gewünschte Produkt? Bitte antworten Sie mit Ja oder Nein."
+    if s.get("product_options"):return " Welche Variante möchten Sie? Bitte nennen Sie den Namen oder die Artikelnummer."
+    if s.get("variant_family"):return " Bitte nennen Sie die gewünschte Größe oder Variantenartikelnummer."
+    if s["stage"]=="quantity":return " Wie viele Stück möchten Sie bestellen?"
+    return " Sie können dieses Produkt bestellen oder ein anderes Produkt nennen."
+
+def described_pack_sizes(p):
+    # Extract only the explicit package/yield notation, not arbitrary weights
+    # (e.g. washing loads or dosage). These are informational, not orderable.
+    desc=p.get("description","")+" "+p.get("additional_info","")
+    result={}
+    for m in SIZE.finditer(desc):
+        if re.match(r"\s*(?:=|für ca\.)",desc[m.end():],re.I):
+            for key in sizes(m[0]):result[key]=f"{m[1]} {m[2].lower()}"
+    return result
+
+def title_sizes(p):
+    return {key:f"{m[1]} {m[2].lower()}" for m in SIZE.finditer(p["name"]) for key in sizes(m[0])}
+
+def size_reply(s,p,products):
+    if is_variant_parent(p):
+        related=[v for v in products if not is_variant_parent(v) and related_variant(p,v) and title_sizes(v)]
+        described=described_pack_sizes(p)
+        variants={key:value for v in related for key,value in title_sizes(v).items()}
+        text=f'{p["name"]} ist ein Sammelartikel ohne eindeutig zugewiesene Packungsgröße.'
+        if described:
+            text+=" In der Beschreibung werden "+", ".join(described[k] for k in sorted(described))+" genannt."
+        if variants:
+            text+=" Separat mit Artikelnummer und Preis hinterlegt: "+", ".join(f'{v["name"]} (Artikel {v["sku"]})' for v in related[:5])+"."
+        else:text+=" Es ist keine konkrete Variante separat mit Artikelnummer und Preis hinterlegt."
+        if s.get("product_choice"):return text+" Meinen Sie dieses Produkt? Sie können auch direkt die gewünschte Größe nennen."
+        return text+context_prompt(s)
+    known=title_sizes(p)
+    if known:
+        text=f'{p["name"]}: Im Artikelnamen ist '+", ".join(known[k] for k in sorted(known))+" angegeben."
+    else:
+        text=f'Für {p["name"]} ist keine eindeutige Größe im Artikelnamen hinterlegt.'
+        described=described_pack_sizes(p)
+        if described:text+=" In der Beschreibung steht "+", ".join(described[k] for k in sorted(described))+"."
+    return text+context_prompt(s)
+
 def is_variant_parent(p):
     desc=p.get("description","")+" "+p.get("additional_info","")
-    pack_sizes=set()
-    for m in re.finditer(r"(?<!\w)\d+(?:[.,]\d+)?\s*(?:kg|g|l|ml)\s*(?:=|für ca\.)",desc,re.I):
-        pack_sizes.update(sizes(m[0]))
+    pack_sizes=described_pack_sizes(p)
     return bool(re.search(r"bitte\s+produktvariante\s+wählen",desc,re.I) or
                 (not sizes(p["name"]) and (len(pack_sizes)>1 or (re.fullmatch(r"V\d+",p["sku"],re.I) and len(desc.strip())>=80 and desc.strip()[:40] in desc.strip()[40:]))))
 
@@ -251,9 +295,29 @@ def respond(c,tenant,call,s,message,model_faq=None):
     # Resolve a suggested product explicitly before taking any quantity.
     choice=s.get("product_choice")
     options=s.get("product_options",[])
+    # Resolve context questions BEFORE changing choice, options or family.
+    # A size/price/description question must not be interpreted as a new name.
+    size_question=bool(SIZE_QUESTION.fullmatch(t))
+    info_question=bool(CONTEXT_INFO.fullmatch(t))
+    family_products=[p for p in products if p["sku"] in s.get("variant_family",[])]
+    if stage!="confirmation" and (size_question or info_question):
+        reference=next((p for p in products if choice and p["sku"]==choice["sku"]),None)
+        if not reference and not options:
+            reference=(family_products[0] if len(family_products)==1 else None) or selected
+            if not reference and not family_products:
+                reference=next((p for p in products if p["sku"]==s.get("last_product")),None)
+        if reference:
+            return size_reply(s,reference,products) if size_question else information_reply(s,reference,t)
+        if options or family_products:
+            return "Zu welcher Variante möchten Sie Informationen? Bitte nennen Sie den Namen oder die Artikelnummer."
+        if size_question:
+            return "Zu welchem Produkt möchten Sie die Größe wissen? Bitte nennen Sie den Produktnamen oder die Artikelnummer."
     if choice:
         p=next((p for p in products if p["sku"]==choice["sku"]),None)
-        if t in YES and p:
+        if p and is_variant_parent(p) and sizes(raw) and not tokens(raw):
+            remember_variants(s,[p],raw)
+            choice=None
+        if t in YES and p and choice:
             s["product_choice"]=None
             return information_reply(s,p,choice["question"]) if choice.get("question") else select_product(s,p)
         if t in NO:
@@ -312,7 +376,7 @@ def respond(c,tenant,call,s,message,model_faq=None):
     # A previous product must not be substituted for an unknown explicitly named item.
     if is_info and not matched:
         last=next((p for p in products if p["sku"]==s.get("last_product")),None)
-        followup=bool(re.fullmatch(r"(?:(?:bitte|können sie mir|kannst du mir|lesen sie mir|nennen sie mir|ich möchte|ich hätte gerne|gibt es|was sind|wie lautet) )?(?:(?:die|den|eine|mehr|weitere|zusätzliche) )*(?:produktbeschreibung|beschreibung|informationen?|zusatzinformationen?|details|preis|nettopreis|bruttopreis|netto|brutto|preis ohne mwst|preis mit mwst)(?: (?:bitte|vorlesen|nennen|wissen|dazu|zu diesem produkt|zu dem produkt|darüber))*",t))
+        followup=info_question
         if last and followup:return information_reply(s,last,t)
     if is_info and not matched:return "Zu welchem Produkt möchten Sie Informationen? Bitte nennen Sie Produktname oder Artikelnummer."
     if len(matched)>1:

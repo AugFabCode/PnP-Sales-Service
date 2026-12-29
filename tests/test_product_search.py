@@ -46,6 +46,61 @@ class SearchTest(unittest.TestCase):
         self.assertFalse(lookup("21.015",extra).candidates)
 
 class SearchFlowTest(unittest.TestCase):
+    def test_size_question_preserves_unconfirmed_and_selected_product(self):
+        with tempfile.TemporaryDirectory() as temp,patch.dict(os.environ,{"APP_ENV":"local","PHONE_PROVIDER":"demo","SIGNUP_TOKEN":"","OGA_BASE_URL":""}):
+            with TestClient(create_app(os.getenv("TEST_DATABASE_URL") or "sqlite:///"+temp+"/sales.db")) as c:
+                r=c.post("/api/register",json={"name":"Test","email":os.urandom(8).hex()+"@example.test","password":"testpasswd123"})
+                h={"X-CSRF-Token":r.json()["csrf"]}
+                catalog=CAT.replace("6 kg = ca. 75 Waschgänge. 15 kg = ca. 187 Waschgänge.","6 kg = ca. 75 Waschgänge. 800 g = 10 WG. 15 kg = ca. 187 Waschgänge. Dosierung 145 ml bei 4,5 kg Wäsche.")
+                r=c.post("/api/catalog/import",headers=h,files={"file":("catalog.tsv",catalog.encode(),"text/tab-separated-values")})
+                self.assertEqual(r.json()["imported"],6)
+                cid=c.post("/api/test-calls",headers=h).json()["id"]
+                def chat(text):return c.post(f"/api/test-calls/{cid}/message",headers=h,json={"message":text}).json()
+                self.assertIn("Ja oder Nein",chat("Reinmacher Classic")["reply"])
+                r=chat("Welche Größe ist das?")
+                for expected in ("800 g","6 kg","15 kg","Sammelartikel","keine konkrete Variante"):
+                    self.assertIn(expected,r["reply"])
+                for forbidden in ("145 ml","4,5 kg","3,30 Euro"):
+                    self.assertNotIn(forbidden,r["reply"])
+                self.assertIsNone(r["pending"])
+                self.assertIn("eindeutiger Preis",chat("Was kostet das?")["reply"])
+                self.assertIn("Packungsgröße",chat("Ja")["reply"])
+                self.assertIn("15 kg",chat("Welche Größen gibt es?")["reply"])
+                self.assertIn("kein eigener Artikel",chat("15 kg")["reply"])
+                self.assertIn("21015 ist nicht",chat("21.015")["reply"])
+                # New product question must not silently refer to the old one.
+                self.assertNotIn("Reinmacher Classic",chat("Beschreibung von Schokolade")["reply"])
+                self.assertIn("55501",chat("Reinmacher Universal 15 Kilo")["reply"])
+                self.assertIn("15 kg",chat("Wie groß ist das?")["reply"])
+                self.assertIsNone(chat("2")["pending"]) # still awaiting confirmation
+                self.assertIn("19,90 Euro",chat("Ja")["reply"])
+                self.assertIn("15 kg",chat("Welche Größe hat das?")["reply"])
+                self.assertEqual(chat("2")["pending"][0]["sku"],"55501")
+
+    def test_size_followup_can_select_variant_without_confirming_parent(self):
+        for has_variant in (False,True):
+            with self.subTest(has_variant=has_variant),tempfile.TemporaryDirectory() as temp,patch.dict(os.environ,{"APP_ENV":"local","PHONE_PROVIDER":"demo","SIGNUP_TOKEN":"","OGA_BASE_URL":""}):
+                with TestClient(create_app(os.getenv("TEST_DATABASE_URL") or "sqlite:///"+temp+"/sales.db")) as c:
+                    r=c.post("/api/register",json={"name":"Test","email":os.urandom(8).hex()+"@example.test","password":"testpasswd123"})
+                    h={"X-CSRF-Token":r.json()["csrf"]}
+                    # Longer name ensures the family suggestion is unique for the initial query.
+                    catalog=CAT+("Reinmacher Classic 15 kg\t21015\t42,00\t35,00\t\t\t\n" if has_variant else "")
+                    c.post("/api/catalog/import",headers=h,files={"file":("catalog.tsv",catalog.encode(),"text/tab-separated-values")})
+                    cid=c.post("/api/test-calls",headers=h).json()["id"]
+                    def chat(text):return c.post(f"/api/test-calls/{cid}/message",headers=h,json={"message":text}).json()
+                    self.assertIn("Ja oder Nein",chat("Reinmacher Classic Alltemperatur")["reply"])
+                    self.assertIn("15 kg",chat("In welchen Größen gibt es das?")["reply"])
+                    r=chat("15 Kilogramm")
+                    self.assertIsNone(r["pending"])
+                    if has_variant:
+                        self.assertIn("21015",r["reply"])
+                        self.assertIn("Ja oder Nein",r["reply"])
+                        self.assertIn("42,00 Euro",chat("Ja")["reply"])
+                        self.assertEqual(chat("1")["pending"][0]["sku"],"21015")
+                    else:
+                        self.assertIn("kein eigener Artikel",r["reply"])
+                        self.assertIsNone(chat("21.015")["pending"])
+
     def test_variant_context_and_priced_row(self):
         for has_variant in (False,True):
             with self.subTest(has_variant=has_variant),tempfile.TemporaryDirectory() as temp,patch.dict(os.environ,{"APP_ENV":"local","PHONE_PROVIDER":"demo","SIGNUP_TOKEN":"","OGA_BASE_URL":""}):
