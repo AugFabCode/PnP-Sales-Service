@@ -28,8 +28,14 @@ class FormatTest(unittest.TestCase):
             ("€6,50 ohne MwSt. / €7,80 mit MwSt.",(780,650)),
             ("7,80 EUR brutto | 6,50 EUR netto",(780,650)),
             ("€0,00mit MwSt.€0,00ohne MwSt.",(0,0)),
+            ("€ 39,90 inkl. MwSt. € 2,66 / 1 kg € 33,25 exkl. MwSt. € 2,22 / 1 kg",(3990,3325)),
+            ("€ 6,30 inkl. MwSt. € 12,57 / 1 l € 5,25 exkl. MwSt. € 10,48 / 1 l",(630,525)),
+            ("€ 5,25 exkl. MwSt. € 10,48 / 1 Stk. € 6,30 inkl. MwSt. € 12,57 / 1 Stk.",(630,525)),
+            ("€ 12,00 inkl. MwSt. € 6,00 / 1 Pr. € 10,00 exkl. MwSt. € 5,00 / 1 Pr.",(1200,1000)),
+            ("€ 12,00 inkl. MwSt. € 6,00 / 1 m € 10,00 exkl. MwSt. € 5,00 / 1 m",(1200,1000)),
+
         ]:self.assertEqual(parse_price(value),wanted,value)
-        for value in ("6,50 ohne MwSt.","7,80 / 6,50","€6,50mit MwSt.€7,80ohne MwSt.","1.234","7,123","-1,00","7,80 USD","ab 7,80"):
+        for value in ("6,50 ohne MwSt.","7,80 / 6,50","€6,50mit MwSt.€7,80ohne MwSt.","1.234","7,123","-1,00","7,80 USD","ab 7,80", "€ 10,00 inkl. MwSt. € 5,00 / 1 kg € 12,00 exkl. MwSt. € 6,00 / 1 kg", "€ 39,90 inkl. MwSt. € 2,66 € 33,25 exkl. MwSt. € 2,22", "€ 39,90 inkl. MwSt. € 2,66 / 1 kg € 33,25 exkl. MwSt. € 2,22 / 1 kg ab 5 Stück"):
             with self.subTest(value=value),self.assertRaises(ValueError):parse_price(value)
     def test_invalid_upload_rejected(self):
         for data in (CSV.replace("https://example.test/produkt","javascript:alert(1)"), CSV.replace("Beschreibung;Zusaetzliche_Informationen","Beschreibung;Beschreibung"), CSV.replace("€7,80mit MwSt.€6,50ohne MwSt.","€6,50ohne MwSt.")):

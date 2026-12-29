@@ -16,7 +16,7 @@ DIGITS={"null":"0","eins":"1","ein":"1","zwei":"2","drei":"3","vier":"4","fünf"
 UNITS={"kg":("mass",1000),"kilo":("mass",1000),"kilogramm":("mass",1000),"g":("mass",1),"gramm":("mass",1),
        "l":("volume",1000),"liter":("volume",1000),"ml":("volume",1),"milliliter":("volume",1),
        "m":("length",1000),"meter":("length",1000),"cm":("length",10),"zentimeter":("length",10),"mm":("length",1),"millimeter":("length",1)}
-SIZE=re.compile(r"(?<!\w)(\d+(?:[.,]\d+)?)\s*("+"|".join(sorted(UNITS,key=len,reverse=True))+r")(?!\w)",re.I)
+SIZE=re.compile(r"(?<![^\W_])((?:0|[1-9]\d*)(?:[.,]\d+)?)[\s_-]*("+"|".join(sorted(UNITS,key=len,reverse=True))+r")(?![^\W_])",re.I)
 
 def normalize(text):
     return " ".join(re.findall(r"\w+",unicodedata.normalize("NFKC",text).casefold()))
@@ -31,9 +31,29 @@ def sizes(text):
         found.append((kind,Decimal(m[1].replace(",","."))*factor))
     return frozenset(found)
 
+def product_measurements(product):
+    name=product["name"]
+    result={key:f"{m[1]} {m[2].lower()}" for m in SIZE.finditer(name) for key in sizes(m[0])}
+    # Some shop slugs drop the decimal comma, e.g. 08-kg. Do not infer the
+    # value from that slug alone. Only use a single explicit package/yield
+    # mention in the variant's description that corroborates the exact value.
+    if not result and " - " in name:
+        suffix=name.rsplit(" - ",1)[1]
+        m=re.match(r"0([0-9]+)[_-](kg|g|l|ml)(?=[_-]|$)",suffix,re.I)
+        if m:
+            kind,factor=UNITS[m[2].lower()]
+            wanted=(kind,Decimal("0."+m[1])*factor)
+            stated={}
+            description=product.get("description","")
+            for item in SIZE.finditer(description):
+                if re.match(r"\s*(?:=|für ca\.)",description[item.end():],re.I):
+                    for key in sizes(item[0]):stated[key]=f"{item[1]} {item[2].lower()}"
+            if set(stated)=={wanted}:result[wanted]=stated[wanted]
+    return result
+
 def tokens(text):
     # Measurement is compared separately. Numerals such as 4/5-Naht remain.
-    subject=normalize(SIZE.sub(" ",text))
+    subject=normalize(SIZE.sub(" ",text).replace("_"," "))
     # Common STT segmentations/spellings; apply equally to catalog and query.
     subject=re.sub(r"\b(?:rein|rhein|rain)\s*(?:macher|machen)\b","reinmacher",subject)
     words=subject.split()
@@ -113,7 +133,7 @@ def lookup(message,products):
             score=max(full if full>=.86 else 0,prefix if prefix>=.90 else 0)
             if not score:continue
         else:continue
-        if requested and not requested<=sizes(name):
+        if requested and not requested<=product_measurements(product).keys():
             missing.append((score,product));continue
         good.append((score,product))
     def ranked(items):

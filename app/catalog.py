@@ -36,6 +36,17 @@ def parse_price(value):
     first=rf"(?P<first>{AMOUNT})"
     second=rf"(?P<second>{AMOUNT})"
     def token(amount):return rf"(?:{CURRENCY}\s*)?{amount}(?:\s*{CURRENCY})?"
+    # Shop exports may append explicitly labeled comparison prices after each
+    # package price. Match the entire field; never use the per-unit amount as
+    # the price of an order position.
+    unit_price=rf"\s*{CURRENCY}\s*{AMOUNT}\s*/\s*[1-9][0-9]*\s*(?:kg|g|l|ml|m|cm|stk\.?|stück|pr\.?|paar)(?!\w)"
+    for labels,reverse in (((GROSS,NET),False),((NET,GROSS),True)):
+        m=re.fullmatch(token(first)+r"\s*"+labels[0]+unit_price+r"\s*"+token(second)+r"\s*"+labels[1]+unit_price,value,re.I)
+        if m:
+            a,b=cents(m["first"]),cents(m["second"])
+            gross,net=(b,a) if reverse else (a,b)
+            if net>gross:raise ValueError("Nettopreis darf nicht über dem Bruttopreis liegen.")
+            return gross,net
     for labels,reverse in (((GROSS,NET),False),((NET,GROSS),True)):
         m=re.fullmatch(token(first)+r"\s*"+labels[0]+r"\s*(?:[/|;]\s*)?"+token(second)+r"\s*"+labels[1],value,re.I)
         if m:

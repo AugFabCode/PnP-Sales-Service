@@ -45,6 +45,37 @@ class SearchTest(unittest.TestCase):
         self.assertEqual({p["sku"] for p in lookup("Einmal Rheinmacher, Colour.",extra).candidates},{"21315","V21206"})
         self.assertFalse(lookup("21.015",extra).candidates)
 
+class VariantExportTest(unittest.TestCase):
+    def test_variant_export_order(self):
+        catalog="Produktname;Artikelnummer;Preis;Beschreibung;Zusaetzliche_Informationen\n"+ "\n".join([
+            "Test Waschmittel - 08-kg-10-wg;21001;€ 3,30 inkl. MwSt. € 4,12 / 1 kg € 2,75 exkl. MwSt. € 3,43 / 1 kg;800 g = 10 WG;",
+            "Test Waschmittel - 15_kg_-_187_wg;21015;€ 39,90 inkl. MwSt. € 2,66 / 1 kg € 33,25 exkl. MwSt. € 2,22 / 1 kg;15 kg = ca. 187 Waschgänge;",
+            "Test Waschmittel - 6-kg-75-wg;21006;€ 18,90 inkl. MwSt. € 3,15 / 1 kg € 15,75 exkl. MwSt. € 2,63 / 1 kg;6 kg = ca. 75 Waschgänge;",
+        ])+"\n"
+        rows=parse_catalog(catalog.encode())
+        self.assertEqual([p["sku"] for p in lookup("Test Waschmittel 800 g",rows).candidates],["21001"])
+        self.assertTrue(lookup("Test Waschmittel 8 kg",rows).missing_size)
+        self.assertEqual([p["sku"] for p in lookup("Test Waschmittel 15 kg",rows).candidates],["21015"])
+        with tempfile.TemporaryDirectory() as temp,patch.dict(os.environ,{"APP_ENV":"local","PHONE_PROVIDER":"demo","SIGNUP_TOKEN":"","OGA_BASE_URL":""}):
+            with TestClient(create_app(os.getenv("TEST_DATABASE_URL") or "sqlite:///"+temp+"/sales.db")) as c:
+                r=c.post("/api/register",json={"name":"Test","email":os.urandom(8).hex()+"@example.test","password":"testpasswd123"})
+                h={"X-CSRF-Token":r.json()["csrf"]}
+                r=c.post("/api/catalog/import",headers=h,files={"file":("variants.csv",catalog.encode(),"text/csv")})
+                self.assertEqual(r.json()["imported"],3)
+                cid=c.post("/api/test-calls",headers=h).json()["id"]
+                def chat(text):return c.post(f"/api/test-calls/{cid}/message",headers=h,json={"message":text}).json()
+                self.assertIn("Mehrere passende Produkte",chat("Test Waschmittel")["reply"])
+                r=chat("Welche Größe ist das?")
+                for expected in ("800 g","6 kg","15 kg"):self.assertIn(expected,r["reply"])
+                self.assertIn("21015",chat("15 kg")["reply"])
+                self.assertIn("39,90 Euro",chat("Ja")["reply"])
+                self.assertEqual(chat("2")["pending"][0]["price_cents"],3990)
+                for text in ("Nein","Anna Huber","Hauptstraße 12, 1010 Wien","Nein","Bestellung bestätigen"):r=chat(text)
+                self.assertIn("verbindlich",r["reply"])
+                order=c.get("/api/dashboard").json()["orders"][0]
+                self.assertEqual(order["items"][0]["sku"],"21015")
+                self.assertEqual(order["total_cents"],7980)
+
 class SearchFlowTest(unittest.TestCase):
     def test_size_question_preserves_unconfirmed_and_selected_product(self):
         with tempfile.TemporaryDirectory() as temp,patch.dict(os.environ,{"APP_ENV":"local","PHONE_PROVIDER":"demo","SIGNUP_TOKEN":"","OGA_BASE_URL":""}):

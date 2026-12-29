@@ -5,7 +5,7 @@ import unicodedata
 from .catalog import all_products, money
 from .billing import bill, minimum_message, bill_message, shipping_policy
 from .security import uid
-from .search import lookup, sizes, tokens, article_code, related_variant, Match, SIZE
+from .search import lookup, sizes, tokens, article_code, related_variant, Match, SIZE, product_measurements
 from .address import empty_address, format_address, parse_address, valid_address, capture_address, next_address_question, clean
 
 def norm(s):
@@ -157,7 +157,7 @@ def described_pack_sizes(p):
     return result
 
 def title_sizes(p):
-    return {key:f"{m[1]} {m[2].lower()}" for m in SIZE.finditer(p["name"]) for key in sizes(m[0])}
+    return product_measurements(p)
 
 def size_reply(s,p,products):
     if is_variant_parent(p):
@@ -174,7 +174,7 @@ def size_reply(s,p,products):
         return text+context_prompt(s)
     known=title_sizes(p)
     if known:
-        text=f'{p["name"]}: Im Artikelnamen ist '+", ".join(known[k] for k in sorted(known))+" angegeben."
+        text=f'{p["name"]}: Laut Produktdaten: '+", ".join(known[k] for k in sorted(known))+"."
     else:
         text=f'Für {p["name"]} ist keine eindeutige Größe im Artikelnamen hinterlegt.'
         described=described_pack_sizes(p)
@@ -185,7 +185,7 @@ def is_variant_parent(p):
     desc=p.get("description","")+" "+p.get("additional_info","")
     pack_sizes=described_pack_sizes(p)
     return bool(re.search(r"bitte\s+produktvariante\s+wählen",desc,re.I) or
-                (not sizes(p["name"]) and (len(pack_sizes)>1 or (re.fullmatch(r"V\d+",p["sku"],re.I) and len(desc.strip())>=80 and desc.strip()[:40] in desc.strip()[40:]))))
+                (not product_measurements(p) and (len(pack_sizes)>1 or (re.fullmatch(r"V\d+",p["sku"],re.I) and len(desc.strip())>=80 and desc.strip()[:40] in desc.strip()[40:]))))
 
 def remember_variants(s,products,requested=""):
     clear_selection(s)
@@ -308,6 +308,10 @@ def respond(c,tenant,call,s,message,model_faq=None):
                 reference=next((p for p in products if p["sku"]==s.get("last_product")),None)
         if reference:
             return size_reply(s,reference,products) if size_question else information_reply(s,reference,t)
+        if size_question and options:
+            variants=[p for p in products if p["sku"] in options]
+            details=[f'{", ".join(title_sizes(p).values())} (Artikel {p["sku"]})' for p in variants if title_sizes(p) and not is_variant_parent(p)]
+            if details:return "Die folgenden Größen sind als einzelne Artikel hinterlegt: "+"; ".join(details)+". Welche Größe möchten Sie?"
         if options or family_products:
             return "Zu welcher Variante möchten Sie Informationen? Bitte nennen Sie den Namen oder die Artikelnummer."
         if size_question:
@@ -327,6 +331,16 @@ def respond(c,tenant,call,s,message,model_faq=None):
             return "Bitte bestätigen Sie zuerst das vorgeschlagene Produkt mit Ja oder Nein."
         s["product_choice"]=None
     if options:
+        if sizes(raw) and not tokens(raw):
+            variants=[p for p in products if p["sku"] in options and not is_variant_parent(p) and sizes(raw)<=product_measurements(p).keys()]
+            if len(variants)==1:
+                p=variants[0]
+                clear_selection(s);reset_variants(s)
+                s["product_choice"]={"sku":p["sku"],"question":""}
+                return f'Meinen Sie {p["name"]}, Artikelnummer {p["sku"]}, für {price_label(p).rstrip(".")}? Bitte bestätigen Sie mit Ja oder Nein.'
+            if not variants:return "Diese Größe ist unter den vorgeschlagenen Varianten nicht hinterlegt. Bitte nennen Sie eine angebotene Größe oder Artikelnummer."
+            s["product_options"]=[p["sku"] for p in variants]
+            return "Mehrere passende Varianten: "+"; ".join(p["name"]+" (Artikel "+p["sku"]+")" for p in variants)+". Welche Artikelnummer möchten Sie?"
         # Ordinal selections refer only to the list actually read to the caller.
         ordinal={"erste":0,"die erste":0,"erster":0,"zweite":1,"die zweite":1,"zweiter":1,"dritte":2,"die dritte":2,"dritter":2,"vierte":3,"die vierte":3,"fünfte":4,"die fünfte":4}
         if t in ordinal and ordinal[t]<len(options):
@@ -345,7 +359,7 @@ def respond(c,tenant,call,s,message,model_faq=None):
     if stage!="confirmation" and families and sizes(raw) and not tokens(raw):
         # Keep the chosen product family across size-only turns.
         requested=sizes(raw)
-        matched=[p for p in products if not is_variant_parent(p) and requested<=sizes(p["name"])
+        matched=[p for p in products if not is_variant_parent(p) and requested<=product_measurements(p).keys()
                  and any(related_variant(f,p) for f in families)]
         if not matched:return missing_variant(s,families,raw)
         s["variant_size"]=raw
@@ -357,7 +371,7 @@ def respond(c,tenant,call,s,message,model_faq=None):
         # different size or product while a variant is being requested.
         requested=sizes(s.get("variant_size",""))
         if any(not any(related_variant(f,p) or f["sku"]==p["sku"] for f in families)
-               or (requested and not requested<=sizes(p["name"]) and not is_variant_parent(p))
+               or (requested and not requested<=product_measurements(p).keys() and not is_variant_parent(p))
                for p in matched):
             reset_variants(s)
             clear_selection(s)
