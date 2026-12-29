@@ -5,7 +5,7 @@ import re
 from decimal import Decimal
 
 HEADERS=("Produktname","Artikelnummer","Preis","Beschreibung","Zusaetzliche_Informationen")
-OPTIONAL=("URL",)
+OPTIONAL=("URL","Netto")
 MAX_TEXT=12000
 
 def header_key(value):
@@ -14,7 +14,7 @@ def header_key(value):
     return re.sub(r"[ _-]+","",value.replace("ä","ae"))
 
 HEADER_MAP={header_key(k):k for k in HEADERS+OPTIONAL}
-HEADER_MAP.update({"produkturl":"URL","produktlink":"URL","link":"URL"})
+HEADER_MAP.update({"produkturl":"URL","produktlink":"URL","link":"URL","preis/brutto":"Preis","brutto":"Preis","bruttopreis":"Preis","netto(optional)":"Netto","nettopreis":"Netto","preis/netto":"Netto"})
 
 # Ambiguous amounts (e.g. 1.234 with no decimal comma) are not guessed.
 AMOUNT=r"(?:[0-9]{1,3}(?:\.[0-9]{3})+,[0-9]{1,2}|[0-9]{1,7}(?:[.,][0-9]{1,2})?)"
@@ -70,7 +70,7 @@ def parse_catalog(raw: bytes):
         if None not in header and len(header)==len(set(header)) and set(HEADERS)<=set(header)<=set(HEADERS+OPTIONAL):
             candidates.append((reader,header))
     if len(candidates)!=1:
-        raise ValueError("CSV benötigt diese Spalten (URL optional): "+", ".join(HEADERS))
+        raise ValueError("CSV benötigt diese Spalten (URL und Netto optional): "+", ".join(HEADERS))
     reader,header=candidates[0]
     rows=[];seen=set()
     try:
@@ -92,7 +92,15 @@ def parse_catalog(raw: bytes):
                     parsed=urlsplit(url)
                     if parsed.scheme not in {"http","https"} or not parsed.hostname or parsed.username or parsed.password or any(ch.isspace() for ch in url):raise ValueError()
                 except ValueError:raise ValueError(f"Zeile {i}: ungültige Produkt-URL.")
-            try:gross,net=parse_price(price)
+            try:
+                gross,net=parse_price(price)
+                if separate:=row.get("Netto","").strip():
+                    m=re.fullmatch(PRICETOKEN+rf"(?:\s*{NET})?",separate,re.I)
+                    if not m:raise ValueError("Ungültiger separater Nettopreis.")
+                    value=cents(m["amount"])
+                    if value>gross:raise ValueError("Nettopreis darf nicht über dem Bruttopreis liegen.")
+                    if net is not None and net!=value:raise ValueError("Widersprüchliche Nettopreise.")
+                    net=value
             except ValueError as exc:raise ValueError(f"Zeile {i}: {exc}") from exc
             rows.append(dict(sku=sku,name=name,price_cents=gross,net_price_cents=net,description=desc,additional_info=info,url=url))
             if len(rows)>5000:raise ValueError("Maximal 5000 Produkte je Sortiment.")

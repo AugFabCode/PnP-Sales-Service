@@ -4,6 +4,7 @@ import time
 import unicodedata
 from .catalog import all_products, money
 from .security import uid
+from .search import lookup, sizes
 
 def norm(s):
     return " ".join(re.findall(r"\w+",unicodedata.normalize("NFKC",s).casefold()))
@@ -19,15 +20,11 @@ def is_farewell(message):
     return bool(not message.rstrip().endswith("?") and (n in {"auf wiedersehen","auf wiederhören","tschüss","ciao","ich habe mich verwählt","gespräch beenden"} or re.search(r"\b(?:ich habe mich verwählt|ich hab mich verwählt|falsch verbunden)\b",n) or re.search(r"(?:[.!;,]\s*|\bdanke\s+)(?:auf wiedersehen|auf wiederhören|tschüss)[.!]*$",message.casefold())))
 
 def start_state():
-    return {"turn":0,"last_reply":"","stage":"product","cart":[],"selected":None,"last_product":None,"customer_name":"","address":"","notes":"","notes_decided":False,"info_remainder":""}
+    return {"turn":0,"last_reply":"","stage":"product","cart":[],"selected":None,"last_product":None,"customer_name":"","address":"","notes":"","notes_decided":False,"info_remainder":"","product_choice":None,"product_options":[],"variant_blocked":[]}
 
 def match_products(message,products):
-    t=norm(message)
-    exact=[p for p in products if t in {norm(p["name"]),norm(p["sku"])}]
-    if exact:return exact
-    # Match complete normalized tokens, not arbitrary substrings or invented SKUs.
-    hits=[p for p in products if any(re.search(r"(?<!\w)"+re.escape(v)+r"(?!\w)",t) for v in (norm(p["sku"]),norm(p["name"])) if v)]
-    return hits
+    result=lookup(message,products)
+    return [] if result.missing_size else result.candidates
 
 def qty(message):
     t=norm(message)
@@ -80,6 +77,43 @@ def read_information(s,text):
     if boundary<500:boundary=1800
     s["info_remainder"]=text[boundary:].lstrip()
     return text[:boundary]+" … Sagen Sie weiterlesen für den nächsten Abschnitt."
+
+def select_product(s,p):
+    if p["sku"] in s.get("variant_blocked",[]):
+        clear_selection(s)
+        return "Für die gewünschte Größe ist diese Artikelnummer nicht eindeutig. Bitte nennen Sie die Artikelnummer der konkreten Variante."
+    # Explicit parent-variant notices, or several packaged amounts matched to
+    # yield in the description: no invented variant price from a generic row.
+    desc=p.get("description","")
+    pack_sizes=set()
+    for m in re.finditer(r"(?<!\w)\d+(?:[.,]\d+)?\s*(?:kg|g|l|ml)\s*=",desc,re.I):
+        pack_sizes.update(sizes(m[0]))
+    if (re.search(r"bitte\s+produktvariante\s+wählen",desc,re.I) or (not sizes(p["name"]) and len(pack_sizes)>1)):
+        clear_selection(s)
+        s["variant_blocked"]=[p["sku"]]
+        return f'{p["name"]} ist als Produkt mit Varianten hinterlegt. Bitte nennen Sie die Artikelnummer der konkreten Größe; eine eindeutige Variante mit Preis ist erforderlich.'
+    s["variant_blocked"]=[]
+    s["selected"]=p["sku"];s["last_product"]=p["sku"];s["stage"]="quantity"
+    s["product_choice"]=None;s["product_options"]=[]
+    return f'{p["name"]}, Artikelnummer {p["sku"]}, Einzelpreis {price_label(p).rstrip(".")}. Wie viele Stück möchten Sie bestellen?'
+
+def information_reply(s,p,t):
+    s["last_product"]=p["sku"]
+    if re.search(r"zusätzlich|zusatz|weitere information",t):
+        result=p["additional_info"] or "Keine zusätzlichen Informationen hinterlegt."
+    elif re.search(r"beschreibung",t):
+        result=p["description"] or "Keine Beschreibung hinterlegt."
+    elif re.search(r"preis|kostet|kosten|teuer|netto|brutto|mwst",t):
+        if re.search(r"netto|ohne mwst",t):
+            result=("Der Nettopreis beträgt "+money(p["net_price_cents"])+" ohne MwSt." if p.get("net_price_cents") is not None else "Ein separater Nettopreis ist nicht hinterlegt.")
+        else:result="Der Einzelpreis beträgt "+price_label(p).rstrip(".")+"."
+    else:result=" ".join(x for x in (p["description"],p["additional_info"]) if x) or "Keine näheren Informationen hinterlegt."
+    return read_information(s,p["name"]+": "+result)
+
+def clear_selection(s):
+    if s["stage"] not in {"confirmation","name","name_edit","address","address_edit","note_choice","note_text"}:
+        s["stage"]="product";s["selected"]=None
+    s["product_choice"]=None;s["product_options"]=[]
 
 def respond(c,tenant,call,s,message,model_faq=None):
     raw=message.strip();t=norm(raw);stage=s["stage"]
@@ -135,45 +169,66 @@ def respond(c,tenant,call,s,message,model_faq=None):
     if stage=="note_text":
         if t in CONFIRM or t in YES or not t or len(raw)>500:return "Bitte nennen Sie den vollständigen Notiztext (maximal 500 Zeichen)."
         s["notes"]=raw;s["notes_decided"]=True;s["stage"]="confirmation";return summary(s)
-    matched=match_products(raw,products)
-    if not matched:
-        # Spoken numeric article identifiers, including leading zeroes.
-        digits={"null":"0","eins":"1","ein":"1","zwei":"2","drei":"3","vier":"4","fünf":"5","sechs":"6","sieben":"7","acht":"8","neun":"9"}
-        utterance=re.sub(r"^(?:artikelnummer|artikel) ","",t)
-        tokens=utterance.split()
-        if len(tokens)>1 and all(x in digits or x.isdigit() for x in tokens):
-            matched=[p for p in products if p["sku"]=="".join(digits.get(x,x) for x in tokens)]
-
-    if INFO.search(t):
+    # Resolve a suggested product explicitly before taking any quantity.
+    choice=s.get("product_choice")
+    options=s.get("product_options",[])
+    if choice:
+        p=next((p for p in products if p["sku"]==choice["sku"]),None)
+        if t in YES and p:
+            s["product_choice"]=None
+            return information_reply(s,p,choice["question"]) if choice.get("question") else select_product(s,p)
+        if t in NO:
+            clear_selection(s);s["last_product"]=None
+            return "Welches Produkt meinen Sie? Nennen Sie bitte den Namen oder die Artikelnummer."
+        if qty(raw) and not any(norm(p["sku"])==t for p in products):
+            return "Bitte bestätigen Sie zuerst das vorgeschlagene Produkt mit Ja oder Nein."
+        s["product_choice"]=None
+    if options:
+        # Ordinal selections refer only to the list actually read to the caller.
+        ordinal={"erste":0,"die erste":0,"erster":0,"zweite":1,"die zweite":1,"zweiter":1,"dritte":2,"die dritte":2,"dritter":2,"vierte":3,"die vierte":3,"fünfte":4,"die fünfte":4}
+        if t in ordinal and ordinal[t]<len(options):
+            p=next((p for p in products if p["sku"]==options[ordinal[t]]),None)
+            if p:return select_product(s,p)
+        if t in YES or (qty(raw) and not any(norm(sku)==t for sku in options)):
+            return "Bitte nennen Sie die gewünschte Variante oder Artikelnummer."
+        s["product_options"]=[]
+    # Quantity is only interpreted against a product already selected explicitly.
+    if stage=="quantity" and selected and (n:=qty(raw)) and not choice and not options:
+        return add_item(s,selected,n)
+    match=lookup(raw,products)
+    matched=match.candidates
+    if match.missing_size:
+        clear_selection(s);s["last_product"]=None
+        s["variant_blocked"]=[p["sku"] for p in matched]
+        names="; ".join(p["name"] for p in matched[:3])
+        return "Für die gewünschte Größe ist kein eigener Artikel mit eindeutigem Preis hinterlegt. Gefunden: "+names+". Bitte nennen Sie die Artikelnummer dieser Größe. Ohne eindeutige Variante nehme ich keine Bestellung dafür auf."
+    is_info=bool(INFO.search(t))
+    # A previous product must not be substituted for an unknown explicitly named item.
+    if is_info and not matched:
         last=next((p for p in products if p["sku"]==s.get("last_product")),None)
-        # Only an unqualified follow-up may refer to the last product.
         followup=bool(re.fullmatch(r"(?:(?:bitte|können sie mir|kannst du mir|lesen sie mir|nennen sie mir|ich möchte|ich hätte gerne|gibt es|was sind|wie lautet) )?(?:(?:die|den|eine|mehr|weitere|zusätzliche) )*(?:produktbeschreibung|beschreibung|informationen?|zusatzinformationen?|details|preis|nettopreis|bruttopreis|netto|brutto|preis ohne mwst|preis mit mwst)(?: (?:bitte|vorlesen|nennen|wissen|dazu|zu diesem produkt|zu dem produkt|darüber))*",t))
-        candidates=matched or ([last] if last and followup else [])
-        if len(candidates)!=1:return "Zu welchem Produkt möchten Sie Informationen? Bitte nennen Sie Produktname oder Artikelnummer."
-        p=candidates[0];s["last_product"]=p["sku"]
-        if re.search(r"zusätzlich|zusatz|weitere information",t):
-            result=p["additional_info"] or "Keine zusätzlichen Informationen hinterlegt."
-        elif re.search(r"beschreibung",t):
-            result=p["description"] or "Keine Beschreibung hinterlegt."
-        elif re.search(r"preis|kostet|kosten|teuer|netto|brutto|mwst",t):
-            if re.search(r"netto|ohne mwst",t):
-                result=("Der Nettopreis beträgt "+money(p["net_price_cents"])+" ohne MwSt." if p.get("net_price_cents") is not None else "Ein separater Nettopreis ist nicht hinterlegt.")
-            else:result="Der Einzelpreis beträgt "+price_label(p).rstrip(".")+"."
-        else:result=" ".join(x for x in (p["description"],p["additional_info"]) if x) or "Keine näheren Informationen hinterlegt."
-        return read_information(s,p["name"]+": "+result)
+        if last and followup:return information_reply(s,last,t)
+    if is_info and not matched:return "Zu welchem Produkt möchten Sie Informationen? Bitte nennen Sie Produktname oder Artikelnummer."
+    if len(matched)>1:
+        clear_selection(s)
+        s["last_product"]=None
+        shown=matched[:5]
+        if stage!="confirmation" and not is_info:s["product_options"]=[p["sku"] for p in shown]
+        return "Mehrere passende Produkte: "+"; ".join(p["name"]+" (Artikel "+p["sku"]+")" for p in shown)+". Welche Variante meinen Sie? Bitte nennen Sie den Namen oder die Artikelnummer."
+    if matched and match.approximate:
+        p=matched[0]
+        if stage=="confirmation" and not is_info:return "Bitte bestätigen oder korrigieren Sie Ihre Bestellung. "+summary(s)
+        clear_selection(s);s["last_product"]=None
+        s["product_choice"]={"sku":p["sku"],"question":t if is_info else ""}
+        return f'Meinen Sie {p["name"]}, Artikelnummer {p["sku"]}? Bitte bestätigen Sie mit Ja oder Nein.'
+    if is_info and matched:return information_reply(s,matched[0],t)
     if stage=="confirmation":return "Bitte bestätigen oder korrigieren Sie Ihre Bestellung. "+summary(s)
-    if stage=="quantity" and selected and (n:=qty(raw)):return add_item(s,selected,n)
     if (stage=="more" and t in NO) or (stage in {"product","more"} and s["cart"] and t in {"zur kasse","fertig","bestellung abschließen"}):
         s["stage"]="name";return "Auf welchen vollständigen Namen darf ich die Bestellung aufnehmen?"
     if stage=="more" and t in YES:s["stage"]="product";return "Welches weitere Produkt möchten Sie bestellen?"
     if not matched and t in {"dieses produkt bestellen","das produkt bestellen","das möchte ich bestellen","ich möchte das bestellen"}:
         matched=[p for p in products if p["sku"]==s.get("last_product")]
-    if len(matched)>1:
-        return "Mehrere passende Produkte: "+"; ".join(p["name"]+" (Artikel "+p["sku"]+")" for p in matched[:8])+". Bitte nennen Sie die eindeutige Artikelnummer."
-    if len(matched)==1:
-        p=matched[0];s["selected"]=p["sku"];s["last_product"]=p["sku"];s["stage"]="quantity"
-        # Deliberately ask quantity rather than confusing numeric SKUs with quantities.
-        return f'{p["name"]}, Artikelnummer {p["sku"]}, Einzelpreis {price_label(p).rstrip(".")}. Wie viele Stück möchten Sie bestellen?'
+    if len(matched)==1:return select_product(s,matched[0])
     if t in {"bestellen","ich möchte bestellen","eine bestellung","ich möchte eine bestellung aufgeben"}:return "Welches Produkt möchten Sie bestellen? Nennen Sie den Namen oder die Artikelnummer."
     if stage=="quantity":return "Bitte nennen Sie eine Anzahl von 1 bis 100 Stück."
     if stage=="more":return "Bitte nennen Sie ein weiteres Produkt oder antworten Sie Nein, um die Bestellung abzuschließen."
