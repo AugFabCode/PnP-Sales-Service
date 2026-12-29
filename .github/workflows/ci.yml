@@ -1,0 +1,68 @@
+name: Prototype verification
+on:
+  pull_request:
+  push:
+    branches: [main, "feat/**"]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: sales
+          POSTGRES_USER: sales
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sales"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -m compileall -q app scripts
+      - run: node --check app/static/app.js
+      - name: SQLite integration
+        run: python -m unittest discover -s tests -v
+      - name: PostgreSQL integration
+        env:
+          TEST_DATABASE_URL: postgresql://sales:ci-only-password@localhost:5432/sales
+        run: python -m unittest discover -s tests -v
+      - name: Docker local startup
+        run: |
+          docker compose up -d --build --wait
+          curl --fail http://127.0.0.1:8087/health
+          curl --fail http://127.0.0.1:8087/ | grep 'PnP'
+      - if: always()
+        run: docker compose logs --no-color && docker compose down -v
+      - name: Cloud configuration and PostgreSQL container startup
+        if: always()
+        env:
+          PNP_DOMAIN: sales.example.test
+          POSTGRES_PASSWORD: SyntheticDatabasePassword1234
+          PNP_APP_DB_PASSWORD: SyntheticAppPassword5678
+          SIGNUP_TOKEN: SyntheticRegistrationToken1234
+          TWILIO_ACCOUNT_SID: ACaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          TWILIO_AUTH_TOKEN: synthetic-token-not-real
+          TWILIO_NUMBER_POOL: "+43100000001"
+        run: |
+          docker compose -f compose.cloud.yaml config --quiet
+          docker compose -f compose.cloud.yaml up -d --build --wait app
+          docker compose -f compose.cloud.yaml exec -T app python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health').read())"
+          docker compose -f compose.cloud.yaml exec -T app python -c "import urllib.request,json,os; from app.db import DB; r=urllib.request.Request('http://127.0.0.1:8000/api/register',data=json.dumps(dict(name='Cloud test',email='cloud@example.test',password='synthetic-password',signup_token=os.environ['SIGNUP_TOKEN'])).encode(),headers={'Content-Type':'application/json'}); assert urllib.request.urlopen(r).status==200; db=DB(); c=db.tx(); conn=c.__enter__(); tenant=conn.one('SELECT id FROM tenants WHERE name=?',('Cloud test',)); assert conn.one('SELECT rolsuper,rolcreatedb FROM pg_roles WHERE rolname=current_user')==dict(rolsuper=False,rolcreatedb=True); c.__exit__(None,None,None); assert db.business(tenant['id']).pg"
+      - name: Cloud cleanup
+        if: always()
+        run: docker compose -f compose.cloud.yaml down -v
+        env:
+          PNP_DOMAIN: sales.example.test
+          POSTGRES_PASSWORD: SyntheticDatabasePassword1234
+          PNP_APP_DB_PASSWORD: SyntheticAppPassword5678
+          SIGNUP_TOKEN: SyntheticRegistrationToken1234
+          TWILIO_ACCOUNT_SID: ACaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          TWILIO_AUTH_TOKEN: synthetic-token-not-real

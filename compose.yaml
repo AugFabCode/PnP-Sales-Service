@@ -1,0 +1,26 @@
+services:
+  app:
+    build: .
+    ports:
+      - "127.0.0.1:${PNP_PORT:-8087}:8000"
+    environment:
+      APP_ENV: local
+      DATABASE_URL: sqlite:///data/sales.db
+      PHONE_PROVIDER: demo
+      OGA_BASE_URL: ${OGA_BASE_URL:-}
+      OGA_USERNAME: ${OGA_USERNAME:-}
+      OGA_PASSWORD: ${OGA_PASSWORD:-}
+      OGA_TOKEN: ${OGA_TOKEN:-}
+      OGA_TTS_VOICE: ${OGA_TTS_VOICE:-}
+    volumes:
+      - localdata:/app/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+volumes:
+  localdata:

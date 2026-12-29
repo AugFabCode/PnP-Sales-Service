@@ -1,0 +1,66 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: sales
+      POSTGRES_USER: sales
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a long random alphanumeric database password}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sales -d sales"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+  db-bootstrap:
+    image: postgres:16
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set a long random alphanumeric database password}
+      PNP_APP_DB_PASSWORD: ${PNP_APP_DB_PASSWORD:?Set a different random alphanumeric application password}
+    volumes:
+      - ./deploy/bootstrap-db.sql:/bootstrap-db.sql:ro
+    command: ["psql", "-h", "db", "-U", "sales", "-d", "sales", "-f", "/bootstrap-db.sql"]
+    restart: "no"
+  app:
+    build: .
+    depends_on:
+      db-bootstrap:
+        condition: service_completed_successfully
+    environment:
+      APP_ENV: cloud
+      DATABASE_URL: postgresql://pnp_app:${PNP_APP_DB_PASSWORD}@db:5432/sales
+      PHONE_PROVIDER: twilio
+      PUBLIC_BASE_URL: https://${PNP_DOMAIN:?Set DNS hostname}
+      SIGNUP_TOKEN: ${SIGNUP_TOKEN:?Set a random registration token}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:?Set Twilio account SID}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:?Set Twilio auth token}
+      TWILIO_NUMBER_POOL: ${TWILIO_NUMBER_POOL:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+  caddy:
+    image: caddy:2
+    environment:
+      PNP_DOMAIN: ${PNP_DOMAIN:?Set DNS hostname}
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+      - caddyconfig:/config
+    restart: unless-stopped
+volumes:
+  pgdata:
+  caddydata:
+  caddyconfig:

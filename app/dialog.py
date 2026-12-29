@@ -1,0 +1,164 @@
+"""Deterministic sales state machine shared by browser and signed phone calls."""
+import re
+import time
+import unicodedata
+from .catalog import all_products, money
+from .security import uid
+
+def norm(s):
+    return " ".join(re.findall(r"\w+",unicodedata.normalize("NFKC",s).casefold()))
+
+YES={"ja","ja bitte","ja gerne","gerne"}
+NO={"nein","nein danke","keine weiteren","das war alles"}
+CONFIRM={"bestellung bestätigen","bestellung bestaetigen","verbindlich bestellen","ja bestellung bestätigen"}
+INFO=re.compile(r"\b((?:produkt)?beschreibung|(?:produkt|zusatz)?informationen?|details|preis|kostet|kosten|teuer|was ist|was enthält|erzählen|vorlesen)\b")
+NUMBERS={"ein":1,"eins":1,"eine":1,"einen":1,"zwei":2,"drei":3,"vier":4,"fünf":5,"sechs":6,"sieben":7,"acht":8,"neun":9,"zehn":10,"elf":11,"zwölf":12}
+
+def is_farewell(message):
+    n=norm(message)
+    return bool(not message.rstrip().endswith("?") and (n in {"auf wiedersehen","auf wiederhören","tschüss","ciao","ich habe mich verwählt","gespräch beenden"} or re.search(r"\b(?:ich habe mich verwählt|ich hab mich verwählt|falsch verbunden)\b",n) or re.search(r"(?:[.!;,]\s*|\bdanke\s+)(?:auf wiedersehen|auf wiederhören|tschüss)[.!]*$",message.casefold())))
+
+def start_state():
+    return {"turn":0,"last_reply":"","stage":"product","cart":[],"selected":None,"last_product":None,"customer_name":"","address":"","notes":"","notes_decided":False}
+
+def match_products(message,products):
+    t=norm(message)
+    exact=[p for p in products if t in {norm(p["name"]),norm(p["sku"])}]
+    if exact:return exact
+    # Match complete normalized tokens, not arbitrary substrings or invented SKUs.
+    hits=[p for p in products if any(re.search(r"(?<!\w)"+re.escape(v)+r"(?!\w)",t) for v in (norm(p["sku"]),norm(p["name"])) if v)]
+    return hits
+
+def qty(message):
+    t=norm(message)
+    if t in NUMBERS:return NUMBERS[t]
+    m=re.fullmatch(r"(\d{1,3})(?: stück| stk| exemplare)?",t)
+    if not m:
+        w=re.fullmatch(r"("+"|".join(NUMBERS)+r")(?: stück| stk| exemplare)",t)
+        return NUMBERS[w[1]] if w else None
+    n=int(m[1]);return n if 1<=n<=100 else None
+
+def valid_name(s):
+    s=s.strip(" ,.!?")
+    return 2<=len(s)<=120 and bool(re.fullmatch(r"[^\W\d_]+(?:[ .’'-]+[^\W\d_]+)*",s)) and norm(s) not in YES|NO|CONFIRM and not re.search(r"\b(bestellen|bestellung|ändern|weiter|abbrechen|danke|bitte)\b",norm(s))
+
+def valid_address(s):
+    # Street/house number, 4-5 digit postal code and locality; no claim of postal verification.
+    return 10<=len(s)<=300 and bool(re.search(r"[^\d]+\s+\d+[a-zA-Z]?(?:[/ -]\d+)?[, ]+\d{4,5}\s+[^\W\d_]",s))
+
+def total(s):return sum(i["price_cents"]*i["quantity"] for i in s["cart"])
+
+def summary(s):
+    lines="; ".join(f'{i["quantity"]} Stück {i["name"]} (Artikel {i["sku"]}) zu {money(i["price_cents"])}' for i in s["cart"])
+    return f'Ihre Bestellung: {lines}. Warenwert: {money(total(s))}. Name: {s["customer_name"]}. Lieferadresse: {s["address"]}. Notiz: {s["notes"] or "keine"}. Ist alles richtig? Für Änderungen sagen Sie Name ändern, Adresse ändern oder Notiz ändern. Sagen Sie Bestellung bestätigen, um die Bestellung verbindlich aufzugeben.'
+
+def note_question(s,tenant):
+    s["stage"]="note_choice"
+    return tenant["note_prompt"]+" Bitte antworten Sie zuerst mit Ja oder Nein."
+
+def add_item(s,p,n):
+    if len(s["cart"])>=8 and not any(i["sku"]==p["sku"] for i in s["cart"]):return "Maximal 8 verschiedene Artikel pro Bestellung."
+    old=next((i for i in s["cart"] if i["sku"]==p["sku"]),None)
+    if old and old["quantity"]+n>100:return "Maximal 100 Stück je Artikel. Bitte nennen Sie eine kleinere Anzahl."
+    if old:
+        old.update(price_cents=p["price_cents"],name=p["name"],quantity=old["quantity"]+n)
+    else:s["cart"].append({k:p[k] for k in ("sku","name","price_cents")}|{"quantity":n})
+    s["stage"]="more"
+    return f'{n} Stück {p["name"]} vorgemerkt. Möchten Sie noch ein weiteres Produkt bestellen?'
+
+def respond(c,tenant,call,s,message,model_faq=None):
+    raw=message.strip();t=norm(raw);stage=s["stage"]
+    products=all_products(c)
+    selected=next((p for p in products if p["sku"]==s["selected"]),None)
+    if t in {"bestellung abbrechen","bestellung verwerfen","warenkorb leeren"}:
+        s.update(start_state()|{"turn":s["turn"],"last_reply":s["last_reply"]})
+        return "Der Warenkorb wurde verworfen. Welches Produkt interessiert Sie?"
+    if stage=="confirmation":
+        if t in CONFIRM:
+            current={p["sku"]:p for p in products}
+            if not s["cart"] or not valid_name(s["customer_name"]) or not valid_address(s["address"]) or not s["notes_decided"]:
+                return "Die Bestellung ist noch nicht vollständig."
+            missing=[i["sku"] for i in s["cart"] if i["sku"] not in current]
+            if missing:
+                s["cart"]=[i for i in s["cart"] if i["sku"] in current];s["stage"]="product"
+                return "Ein Artikel ist nicht mehr im Sortiment: "+", ".join(missing)+". Bitte wählen Sie ein Produkt erneut."
+            changed=False
+            for i in s["cart"]:
+                p=current[i["sku"]]
+                if (i["price_cents"],i["name"])!=(p["price_cents"],p["name"]):
+                    i.update(price_cents=p["price_cents"],name=p["name"]);changed=True
+            if changed:return "Das Sortiment wurde aktualisiert. Bitte prüfen Sie erneut. "+summary(s)
+            oid=uid()
+            c.execute("INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?,?)",(oid,tenant["id"],call["id"],s["customer_name"],s["address"],s["notes"],total(s),"received",call["provider"],int(time.time())))
+            for i in s["cart"]:c.execute("INSERT INTO order_items VALUES (?,?,?,?,?)",(oid,i["sku"],i["name"],i["quantity"],i["price_cents"]))
+            s.update(start_state()|{"turn":s["turn"],"last_reply":s["last_reply"]})
+            return "Ihre Bestellung wurde verbindlich aufgenommen. Bestellnummer: "+oid[:8]+". Vielen Dank!"
+        if t in {"name ändern","namen ändern","die name ändern","namä endan","namä enden"}:
+            s["stage"]="name_edit";return "Wie lautet der richtige Name?"
+        if t in {"adresse ändern","lieferadresse ändern"}:
+            s["stage"]="address_edit";return "Bitte nennen Sie die vollständige Lieferadresse."
+        if t in {"notiz ändern","notiz hinzufügen"}:return note_question(s,tenant)
+        if t in NO:return "Die Bestellung ist noch nicht abgeschickt. Sie können Name, Adresse oder Notiz ändern oder Bestellung abbrechen sagen."
+    if stage in {"name","name_edit"}:
+        name=re.sub(r"^(?:mein name ist|ich heiße|ich heisse|auf den namen)\s+","",raw,flags=re.I).strip(" .,!?:")
+        if not valid_name(name):return "Bitte nennen Sie Ihren Vor- und Nachnamen."
+        s["customer_name"]=name
+        if stage=="name_edit":s["stage"]="confirmation";return summary(s)
+        s["stage"]="address";return "Bitte nennen Sie Ihre vollständige Lieferadresse: Straße und Hausnummer, Postleitzahl und Ort."
+    if stage in {"address","address_edit"}:
+        if not valid_address(raw):return "Bitte nennen Sie Straße mit Hausnummer, Postleitzahl und Ort, zum Beispiel Musterstraße 12, 1010 Wien."
+        s["address"]=raw
+        if stage=="address_edit":s["stage"]="confirmation";return summary(s)
+        return note_question(s,tenant)
+    if stage=="note_choice":
+        if t in YES:s["stage"]="note_text";return "Welche Zustellwünsche oder Sonderwünsche soll ich notieren?"
+        if t in NO:s["notes"]="";s["notes_decided"]=True;s["stage"]="confirmation";return summary(s)
+        return "Bitte antworten Sie zuerst mit Ja oder Nein. "+tenant["note_prompt"]
+    if stage=="note_text":
+        if t in CONFIRM or t in YES or not t or len(raw)>500:return "Bitte nennen Sie den vollständigen Notiztext (maximal 500 Zeichen)."
+        s["notes"]=raw;s["notes_decided"]=True;s["stage"]="confirmation";return summary(s)
+    matched=match_products(raw,products)
+    if not matched:
+        # Spoken numeric article identifiers, including leading zeroes.
+        digits={"null":"0","eins":"1","ein":"1","zwei":"2","drei":"3","vier":"4","fünf":"5","sechs":"6","sieben":"7","acht":"8","neun":"9"}
+        utterance=re.sub(r"^(?:artikelnummer|artikel) ","",t)
+        tokens=utterance.split()
+        if len(tokens)>1 and all(x in digits or x.isdigit() for x in tokens):
+            matched=[p for p in products if p["sku"]=="".join(digits.get(x,x) for x in tokens)]
+
+    if INFO.search(t):
+        last=next((p for p in products if p["sku"]==s.get("last_product")),None)
+        # Only an unqualified follow-up may refer to the last product.
+        followup=bool(re.fullmatch(r"(?:(?:bitte|können sie mir|kannst du mir|lesen sie mir|nennen sie mir|ich möchte|ich hätte gerne|gibt es|was sind|wie lautet) )?(?:(?:die|den|eine|mehr|weitere|zusätzliche) )*(?:produktbeschreibung|beschreibung|informationen?|zusatzinformationen?|details|preis)(?: (?:bitte|vorlesen|nennen|wissen|dazu|zu diesem produkt|zu dem produkt|darüber))*",t))
+        candidates=matched or ([last] if last and followup else [])
+        if len(candidates)!=1:return "Zu welchem Produkt möchten Sie Informationen? Bitte nennen Sie Produktname oder Artikelnummer."
+        p=candidates[0];s["last_product"]=p["sku"]
+        if re.search(r"zusätzlich|zusatz|weitere information",t):
+            result=p["additional_info"] or "Keine zusätzlichen Informationen hinterlegt."
+        elif re.search(r"beschreibung",t):
+            result=p["description"] or "Keine Beschreibung hinterlegt."
+        elif re.search(r"preis|kostet|kosten|teuer",t):
+            result="Der Einzelpreis beträgt "+money(p["price_cents"])+"."
+        else:result=" ".join(x for x in (p["description"],p["additional_info"]) if x) or "Keine näheren Informationen hinterlegt."
+        return p["name"]+": "+result+(" Wie viele Stück möchten Sie bestellen?" if stage=="quantity" else " Sie können dieses Produkt bestellen oder ein anderes Produkt nennen.")
+    if stage=="confirmation":return "Bitte bestätigen oder korrigieren Sie Ihre Bestellung. "+summary(s)
+    if stage=="quantity" and selected and (n:=qty(raw)):return add_item(s,selected,n)
+    if (stage=="more" and t in NO) or (stage in {"product","more"} and s["cart"] and t in {"zur kasse","fertig","bestellung abschließen"}):
+        s["stage"]="name";return "Auf welchen vollständigen Namen darf ich die Bestellung aufnehmen?"
+    if stage=="more" and t in YES:s["stage"]="product";return "Welches weitere Produkt möchten Sie bestellen?"
+    if not matched and t in {"dieses produkt bestellen","das produkt bestellen","das möchte ich bestellen","ich möchte das bestellen"}:
+        matched=[p for p in products if p["sku"]==s.get("last_product")]
+    if len(matched)>1:
+        return "Mehrere passende Produkte: "+"; ".join(p["name"]+" (Artikel "+p["sku"]+")" for p in matched[:8])+". Bitte nennen Sie die eindeutige Artikelnummer."
+    if len(matched)==1:
+        p=matched[0];s["selected"]=p["sku"];s["last_product"]=p["sku"];s["stage"]="quantity"
+        # Deliberately ask quantity rather than confusing numeric SKUs with quantities.
+        return f'{p["name"]}, Artikelnummer {p["sku"]}, Einzelpreis {money(p["price_cents"])}. Wie viele Stück möchten Sie bestellen?'
+    if t in {"bestellen","ich möchte bestellen","eine bestellung","ich möchte eine bestellung aufgeben"}:return "Welches Produkt möchten Sie bestellen? Nennen Sie den Namen oder die Artikelnummer."
+    if stage=="quantity":return "Bitte nennen Sie eine Anzahl von 1 bis 100 Stück."
+    if stage=="more":return "Bitte nennen Sie ein weiteres Produkt oder antworten Sie Nein, um die Bestellung abzuschließen."
+    # Exact FAQ only, never infer products, prices or orders from free-form FAQs.
+    faq=next((f for f in c.all("SELECT question,answer FROM faqs") if norm(f["question"])==t),None)
+    if faq:return faq["answer"]
+    return "Dieses Produkt konnte ich nicht eindeutig finden. Bitte nennen Sie den vollständigen Produktnamen oder die Artikelnummer."
+
