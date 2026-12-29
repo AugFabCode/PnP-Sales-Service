@@ -279,7 +279,10 @@ def create_app(database=None):
         reply=respond(c,tenant,call,state,message,model_faq)
         state["last_reply"]=reply;state["turn"]+=1
         c.execute("UPDATE calls SET state=?,updated=? WHERE id=? AND tenant_id=?",(json.dumps(state),int(time.time()),call["id"],tenant["id"]))
-        note_stage={"name_edit":"name_correction","address_edit":"address_correction","note_choice":"choice","note_text":"text","confirmation":"confirmation"}.get(state["stage"])
+        note_stage={"name_edit":"name_correction","address_edit":"address_correction","address":"address_capture","note_choice":"choice","note_text":"text","confirmation":"confirmation"}.get(state["stage"])
+        if state["stage"] in {"address","address_edit"}:
+            if state.get("address_check")=="confirm":note_stage="address_confirmation"
+            elif state.get("address_check")=="correction":note_stage="address_correction"
         return {"reply":reply,"pending":state["cart"] or None,"note_stage":note_stage,"stage":state["stage"]}
 
     @app.post("/api/test-calls")

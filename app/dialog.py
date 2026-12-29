@@ -5,6 +5,7 @@ import unicodedata
 from .catalog import all_products, money
 from .security import uid
 from .search import lookup, sizes
+from .address import empty_address, format_address, parse_address, valid_address, capture_address, next_address_question, clean
 
 def norm(s):
     return " ".join(re.findall(r"\w+",unicodedata.normalize("NFKC",s).casefold()))
@@ -20,7 +21,7 @@ def is_farewell(message):
     return bool(not message.rstrip().endswith("?") and (n in {"auf wiedersehen","auf wiederhören","tschüss","ciao","ich habe mich verwählt","gespräch beenden"} or re.search(r"\b(?:ich habe mich verwählt|ich hab mich verwählt|falsch verbunden)\b",n) or re.search(r"(?:[.!;,]\s*|\bdanke\s+)(?:auf wiedersehen|auf wiederhören|tschüss)[.!]*$",message.casefold())))
 
 def start_state():
-    return {"turn":0,"last_reply":"","stage":"product","cart":[],"selected":None,"last_product":None,"customer_name":"","address":"","notes":"","notes_decided":False,"info_remainder":"","product_choice":None,"product_options":[],"variant_blocked":[]}
+    return {"turn":0,"last_reply":"","stage":"product","cart":[],"selected":None,"last_product":None,"customer_name":"","address":"","address_draft":{},"address_check":"","notes":"","notes_decided":False,"info_remainder":"","product_choice":None,"product_options":[],"variant_blocked":[]}
 
 def match_products(message,products):
     result=lookup(message,products)
@@ -39,10 +40,6 @@ def valid_name(s):
     s=s.strip(" ,.!?")
     return 2<=len(s)<=120 and bool(re.fullmatch(r"[^\W\d_]+(?:[ .’'-]+[^\W\d_]+)*",s)) and norm(s) not in YES|NO|CONFIRM and not re.search(r"\b(bestellen|bestellung|ändern|weiter|abbrechen|danke|bitte)\b",norm(s))
 
-def valid_address(s):
-    # Street/house number, 4-5 digit postal code and locality; no claim of postal verification.
-    return 10<=len(s)<=300 and bool(re.search(r"[^\d]+\s+\d+[a-zA-Z]?(?:[/ -]\d+)?[, ]+\d{4,5}\s+[^\W\d_]",s))
-
 def total(s):return sum(i["price_cents"]*i["quantity"] for i in s["cart"])
 
 def summary(s):
@@ -52,6 +49,60 @@ def summary(s):
 def note_question(s,tenant):
     s["stage"]="note_choice"
     return tenant["note_prompt"]+" Bitte antworten Sie zuerst mit Ja oder Nein."
+
+ADDRESS_FIELDS={
+    "straße ändern":"street","strasse ändern":"street","hausnummer ändern":"street",
+    "straße und hausnummer ändern":"street","strasse und hausnummer ändern":"street",
+    "postleitzahl ändern":"postal_code","plz ändern":"postal_code",
+    "ort ändern":"city","stadt ändern":"city",
+}
+ADDRESS_COMMANDS={"adresse ändern","lieferadresse ändern"}|set(ADDRESS_FIELDS)
+
+def address_edit_start(s,t,return_stage):
+    current=parse_address(s["address"]) or empty_address()
+    s["stage"]=return_stage
+    s["address_check"]=""
+    if t in ADDRESS_FIELDS:
+        current[ADDRESS_FIELDS[t]]=""
+        s["address_draft"]=current
+        return next_address_question(current)
+    s["address_draft"]=empty_address()
+    return "Bitte nennen Sie die neue Straße und Hausnummer. Sie können auch die vollständige Lieferadresse nennen."
+
+def complete_address(s,tenant,stage):
+    s["address"]=format_address(s["address_draft"])
+    s["address_draft"]={};s["address_check"]=""
+    if stage=="address_edit":
+        s["stage"]="confirmation";return summary(s)
+    return "Lieferadresse: "+s["address"]+". "+note_question(s,tenant)
+
+def address_turn(s,tenant,raw,t,stage):
+    draft=s.get("address_draft") or empty_address()
+    check=s.get("address_check","")
+    if t in ADDRESS_COMMANDS:
+        if t in ADDRESS_FIELDS:
+            draft[ADDRESS_FIELDS[t]]=""
+        else:draft=empty_address()
+        s["address_draft"]=draft;s["address_check"]=""
+        return next_address_question(draft)
+    if check=="confirm":
+        if t in YES:return complete_address(s,tenant,stage)
+        if t in NO:
+            s["address_check"]="correction"
+            return "Was möchten Sie korrigieren? Sagen Sie Straße ändern, Postleitzahl ändern oder Ort ändern."
+    was_partial=any(draft.values())
+    draft=capture_address(draft,raw)
+    s["address_draft"]=draft
+    question=next_address_question(draft)
+    if question:
+        s["address_check"]=""
+        return question
+    # Standard complete addresses keep the established workflow. Piecemeal or
+    # normalized speech gets an extra readback; never guess locality or PLZ.
+    if was_partial or check or clean(raw).strip(" .!?")!=format_address(draft):
+        s["address_check"]="confirm"
+        return "Ich habe folgende Lieferadresse verstanden: "+format_address(draft)+". Ist die Adresse richtig? Bitte antworten Sie mit Ja oder Nein. Sie können auch Straße ändern, Postleitzahl ändern oder Ort ändern sagen."
+    return complete_address(s,tenant,stage)
 
 def add_item(s,p,n):
     if len(s["cart"])>=8 and not any(i["sku"]==p["sku"] for i in s["cart"]):return "Maximal 8 verschiedene Artikel pro Bestellung."
@@ -147,8 +198,7 @@ def respond(c,tenant,call,s,message,model_faq=None):
             return "Ihre Bestellung wurde verbindlich aufgenommen. Bestellnummer: "+oid[:8]+". Vielen Dank!"
         if t in {"name ändern","namen ändern","die name ändern","namä endan","namä enden"}:
             s["stage"]="name_edit";return "Wie lautet der richtige Name?"
-        if t in {"adresse ändern","lieferadresse ändern"}:
-            s["stage"]="address_edit";return "Bitte nennen Sie die vollständige Lieferadresse."
+        if t in ADDRESS_COMMANDS:return address_edit_start(s,t,"address_edit")
         if t in {"notiz ändern","notiz hinzufügen"}:return note_question(s,tenant)
         if t in NO:return "Die Bestellung ist noch nicht abgeschickt. Sie können Name, Adresse oder Notiz ändern oder Bestellung abbrechen sagen."
     if stage in {"name","name_edit"}:
@@ -156,13 +206,11 @@ def respond(c,tenant,call,s,message,model_faq=None):
         if not valid_name(name):return "Bitte nennen Sie Ihren Vor- und Nachnamen."
         s["customer_name"]=name
         if stage=="name_edit":s["stage"]="confirmation";return summary(s)
-        s["stage"]="address";return "Bitte nennen Sie Ihre vollständige Lieferadresse: Straße und Hausnummer, Postleitzahl und Ort."
+        s["stage"]="address";s["address_draft"]={};s["address_check"]="";return "Bitte nennen Sie zuerst Straße und Hausnummer. Sie können auch die vollständige Lieferadresse nennen."
     if stage in {"address","address_edit"}:
-        if not valid_address(raw):return "Bitte nennen Sie Straße mit Hausnummer, Postleitzahl und Ort, zum Beispiel Musterstraße 12, 1010 Wien."
-        s["address"]=raw
-        if stage=="address_edit":s["stage"]="confirmation";return summary(s)
-        return note_question(s,tenant)
+        return address_turn(s,tenant,raw,t,stage)
     if stage=="note_choice":
+        if t in ADDRESS_COMMANDS:return address_edit_start(s,t,"address")
         if t in YES:s["stage"]="note_text";return "Welche Zustellwünsche oder Sonderwünsche soll ich notieren?"
         if t in NO:s["notes"]="";s["notes_decided"]=True;s["stage"]="confirmation";return summary(s)
         return "Bitte antworten Sie zuerst mit Ja oder Nein. "+tenant["note_prompt"]
