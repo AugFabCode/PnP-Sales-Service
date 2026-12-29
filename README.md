@@ -1,0 +1,79 @@
+# PnP Sales Service
+
+Telefon-Verkaufsassistenz für kleine Betriebe auf Basis der PnP-Reception-Architektur. Eigenständige Anwendung mit eigenen Datenbanken, Konten, Rufnummern und lokalem Browser-Test (Text, STT/TTS über bestehendes OGA). Kein Termin-/Kalendermodul.
+
+## Lokale Installation unter Windows
+
+Voraussetzungen: Git, Docker Desktop mit Linux-Engine. Im Terminal:
+
+```powershell
+cd C:\AI
+git clone https://github.com/AugFabCode/PnP-Sales-Service.git
+cd PnP-Sales-Service
+Copy-Item .env.example .env
+docker compose up -d --build --wait
+Start-Process http://localhost:8087
+```
+
+Registrieren Sie einen eigenen Testbetrieb mit E-Mail-Adresse und mindestens zwölf Zeichen langem Passwort. Es gibt keine universellen Demo-Zugangsdaten. Das lokale Demo-Telefon hat keine echte Rufnummer. **Port 8087** trennt den Service vom PnP Reception Service (8086). Nicht dieselben Compose-Volumes verwenden.
+
+### Vorhandene OGA-Modelle verwenden
+
+Für Mikrofon und Vorlesen in `.env` konfigurieren:
+
+```dotenv
+PNP_PORT=8087
+OGA_BASE_URL=http://host.docker.internal:8000
+OGA_USERNAME=
+OGA_PASSWORD=
+OGA_TOKEN=
+OGA_TTS_VOICE=
+```
+
+Entweder einen gültigen OGA-Token oder OGA-Benutzername plus Passwort verwenden. Nur die tatsächlich eingerichteten Zugangsdaten eintragen. Das OGA-Backend muss aus dem Container erreichbar sein; ggf. den Host-Bind und erlaubte Hosts in OGA gezielt konfigurieren. OGA übernimmt die konfigurierte deutsche STT/TTS (z. B. Whisper/Kokoro), ohne ein Modell neu herunterzuladen. Browser-Test: `Telefonie → Testgespräch starten → Automatisch vorlesen` aktivieren. Dann `Aufnahme starten`, `Aufnahme senden`. Anschließend `docker compose up -d --build --wait` zum Übernehmen der Konfiguration. Texteingabe funktioniert ohne OGA.
+
+## Sortiment und Wissensbasis
+
+Unter Wissensbasis die Vorlage laden oder [examples/sortiment.csv](examples/sortiment.csv) verwenden. CSV UTF-8 (auch mit BOM), Semikolon oder Komma; bei Komma als Trennzeichen dezimale Kommas in Anführungszeichen. Exakte Spalten:
+
+| Produktname | Artikelnummer | Preis | Beschreibung | Zusaetzliche_Informationen |
+|---|---|---|---|---|
+| Kaffee Arabica | 0012 | 12,90 | 500 Gramm ganze Bohnen | Bio. Kühl und trocken lagern. |
+
+Artikelnummern als Text speichern (Excel darf führende Nullen nicht entfernen). Eindeutige Artikelnummer je Sortiment, alphanumerisch mit Punkt, Bindestrich, Unterstrich oder Slash, max. 40 Zeichen. Preis ist der vom Betrieb eingetragene Einzelpreis in EUR (max. zwei Nachkommastellen; keine automatische Steuer-/Versandkostenberechnung). Name max. 120, Beschreibung und Zusatzinformation je 1200 Zeichen. Maximal 5000 Produkte bzw. 2 MB. Ein geprüfter Import ersetzt das komplette Sortiment **atomar**; bereits bestätigte Bestellpositionen bleiben unverändert. Beschreibungen werden als Daten, nicht als Anweisungen behandelt.
+
+Die Wissensbasis enthält zusätzlich bearbeitbare Begrüßung, Ja/Nein-Notizfrage für Zustell-/Sonderwünsche, Verabschiedung und allgemeine FAQs. Persönliche Zustellnotizen werden bewusst nur bei der jeweiligen Bestellung gespeichert, nicht in der wiederverwendbaren FAQ-Wissensbasis.
+
+## Gespräch
+
+1. Produktname oder Artikelnummer nennen (z. B. 0012, Artikelnummer null null eins zwei); bei mehreren Treffern fragt der Agent die eindeutige Artikelnummer nach.
+2. Auf Nachfrage liest er die Produktbeschreibung, zusätzliche Informationen oder den Preis aus der CSV vor. Beispiel: „Produktbeschreibung von Kaffee Arabica“, danach „Zusätzliche Informationen“. Fehlende Daten werden nicht ergänzt oder erfunden.
+3. Artikelmenge separat angeben (1–100 Stück pro Artikel), weitere Produkte hinzufügen oder „Nein“ sagen.
+4. Namen und Lieferadresse angeben: Straße mit Hausnummer, vier- oder fünfstellige PLZ, Ort. Die Prüfung kontrolliert nur das Format, nicht die tatsächliche Zustellbarkeit.
+5. Die konfigurierbare Notizfrage zuerst mit Ja oder Nein beantworten. Nach Ja wird der Wunsch aufgenommen.
+6. Alle Positionen, Einzelpreise, Warenwert, Name, Adresse und Notiz werden wiederholt. „Name ändern“, „Adresse ändern“, „Notiz ändern“ oder „Bestellung abbrechen“ möglich. Erst „Bestellung bestätigen“ bzw. „verbindlich bestellen“ speichert. Preisänderungen werden erneut vorgelegt; entfernte Artikel müssen neu ausgewählt werden.
+7. Bestellungen im Dashboard einsehen, Status ändern, drucken oder CSV exportieren. Abbruch/Verabschiedung verwirft den unbestätigten Warenkorb.
+
+Der Prototyp begrenzt Warenkörbe auf acht unterschiedliche Artikel, damit die gesprochene Zusammenfassung vollständig bleibt. Das deterministische Matching unterstützt exakte Produktnamen, Artikelnummern in Sätzen und einfache gesprochene Ziffernfolgen. Es führt keine unsicheren LLM-Produktzuordnungen durch. Keine automatische Zahlungsabwicklung, Warenbestandsprüfung oder Versandbuchung. Die angezeigte Bestellbestätigung bedeutet Aufnahme in die Betriebsdatenbank; ein Betrieb muss die Bestellungen bearbeiten. Die FAQ-Suche ist exakt, kein generatives Modell wird mit Adressen/Bestellungen gefüttert.
+
+## Cloud
+
+`compose.cloud.yaml` enthält PostgreSQL, einen Bootstrap für die eigene App-Rolle mit CREATEDB (kein Superuser), Anwendung und Caddy HTTPS. Jeder Kunde erhält eine physisch eigene PostgreSQL-Datenbank (lokal eine SQLite-Datei); die Registry enthält Konten, konfigurierbare Gesprächsbausteine und Rufnummernzuordnung.
+
+1. Eigenen DNS-Namen auf den Server setzen. Ports 80/443 freigeben, einmalig `cp .env.cloud.example .env.cloud`.
+2. Starke separate alphanumerische DB-Passwörter und Registrierungscode (mind. 24 Zeichen) setzen. Twilio-Zugangsdaten und vorab erworbene/verifizierte E.164-Rufnummern im Pool konfigurieren.
+3. `docker compose --env-file .env.cloud -f compose.cloud.yaml up -d --build --wait`.
+4. Twilio-Voice-Webhook auf `https://<domain>/webhooks/twilio/voice` (POST) einstellen; siehe `scripts/configure_twilio_pool.py`. Nummern werden im Dashboard aus dem Pool zugewiesen. Keine automatische Kauf-/Verifizierungsfunktion.
+5. Echten Anruf prüfen. Twilio verarbeitet Sprachdaten mit deutschem Gather/Say und signierten, idempotenten Webhooks. Der Cloud-Browser bleibt ohne konfigurierte OGA-Instanz im Textmodus.
+
+Vor produktiver Nutzung Datenschutz, Auftragsverarbeitung, Telefonnummern-/Adressdaten, Kundeninformation, Vertragsbedingungen, Löschfristen, Liefer-/Steuerkosten und tatsächlichen Bestellprozess betrieblich klären. Keine Kundendaten in öffentlich zugänglichen FAQs ablegen. PostgreSQL-Cluster inklusive aller Betriebsdatenbanken regelmäßig sichern; keine Volumes löschen. Das Setup ist ein testbarer Prototyp, keine zertifizierte Shop- oder Zahlungsverarbeitung.
+
+## Tests
+
+```bash
+pip install -r requirements.txt
+python -m unittest discover -s tests -v
+node --check app/static/app.js
+```
+
+CI prüft SQLite, PostgreSQL, Containerstart und Cloud-Konfiguration.
