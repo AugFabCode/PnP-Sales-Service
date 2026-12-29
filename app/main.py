@@ -42,6 +42,10 @@ class DialogTexts(BaseModel):
     farewell:DialogText
 class Settings(BaseModel):
     name:Annotated[str,StringConstraints(strip_whitespace=True,min_length=2,max_length=100)]
+    minimum_order_cents:int=Field(default=0,ge=0,le=999999999,strict=True)
+    shipping_fee_cents:int=Field(default=0,ge=0,le=999999999,strict=True)
+    free_shipping_from_cents:int|None=Field(default=None,ge=0,le=999999999,strict=True)
+    delivery_info:str=Field(default="",max_length=400)
 class OrderStatus(BaseModel):
     status:str=Field(pattern="^(received|processing|shipped|cancelled)$")
 class DocumentText(BaseModel):
@@ -181,7 +185,10 @@ def create_app(database=None):
         user=auth(request,True)
         with db.tx(True) as c:
             c.lock_tenant(user["tenant_id"])
-            c.execute("UPDATE tenants SET name=? WHERE id=?",(data.name,user["tenant_id"]))
+            values=data.model_dump(exclude_unset=True)
+            columns=("name","minimum_order_cents","shipping_fee_cents","free_shipping_from_cents","delivery_info")
+            fields=[k for k in columns if k in values]
+            c.execute("UPDATE tenants SET "+",".join(k+"=?" for k in fields)+" WHERE id=?",tuple(values[k] for k in fields)+(user["tenant_id"],))
         return {"ok":True}
 
     @app.post("/api/knowledge/dialog")

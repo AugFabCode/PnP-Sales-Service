@@ -10,7 +10,11 @@ CREATE TABLE IF NOT EXISTS tenants (
  id TEXT PRIMARY KEY, name TEXT NOT NULL, greeting TEXT NOT NULL,
  storage_version INTEGER NOT NULL DEFAULT 0,
  farewell TEXT NOT NULL DEFAULT 'Vielen Dank für Ihren Anruf. Auf Wiederhören!',
- note_prompt TEXT NOT NULL DEFAULT 'Möchten Sie eine Notiz zu Ihren Zustellwünschen oder Sonderwünschen hinzufügen?');
+ note_prompt TEXT NOT NULL DEFAULT 'Möchten Sie eine Notiz zu Ihren Zustellwünschen oder Sonderwünschen hinzufügen?',
+ minimum_order_cents INTEGER NOT NULL DEFAULT 0 CHECK(minimum_order_cents>=0),
+ shipping_fee_cents INTEGER NOT NULL DEFAULT 0 CHECK(shipping_fee_cents>=0),
+ free_shipping_from_cents INTEGER CHECK(free_shipping_from_cents>=0),
+ delivery_info TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS users (
  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
  email TEXT NOT NULL UNIQUE, password TEXT NOT NULL);
@@ -89,6 +93,7 @@ class DB:
             c.execute("INSERT INTO tenant_identity VALUES (?) ON CONFLICT(id) DO NOTHING",(tid,))
             c.assert_owner(tid)
             upgrade_catalog(c)
+            upgrade_orders(c)
         return target
 
     @contextmanager
@@ -108,6 +113,7 @@ class DB:
             if self.pg:c.execute("SELECT pg_advisory_xact_lock(726094)")
             for statement in SCHEMA.split(";"):
                 if statement.strip():c.execute(statement)
+            upgrade_tenants(c)
             # Upgrade only already provisioned businesses and verify DB ownership.
             # Registry then tenant lock matches normal business transaction order.
             for tenant in c.all("SELECT id FROM tenants WHERE storage_version=1"):
@@ -115,16 +121,36 @@ class DB:
                     business.assert_owner(tenant["id"])
                     if business.pg:business.one("SELECT id FROM business_lock WHERE id=1 FOR UPDATE")
                     upgrade_catalog(business)
+                    upgrade_orders(business)
 
-def upgrade_catalog(c):
-    definitions={"net_price_cents":"INTEGER CHECK(net_price_cents>=0)","url":"TEXT NOT NULL DEFAULT ''"}
+def add_columns(c,table,definitions):
     if c.pg:
         for column,definition in definitions.items():
-            c.execute(f"ALTER TABLE products ADD COLUMN IF NOT EXISTS {column} {definition}")
+            c.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition}")
     else:
-        existing={row["name"] for row in c.all("PRAGMA table_info(products)")}
+        existing={row["name"] for row in c.all(f"PRAGMA table_info({table})")}
         for column,definition in definitions.items():
-            if column not in existing:c.execute(f"ALTER TABLE products ADD COLUMN {column} {definition}")
+            if column not in existing:c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+def upgrade_catalog(c):
+    add_columns(c,"products",{"net_price_cents":"INTEGER CHECK(net_price_cents>=0)","url":"TEXT NOT NULL DEFAULT ''"})
+
+def upgrade_tenants(c):
+    add_columns(c,"tenants",{
+        "minimum_order_cents":"INTEGER NOT NULL DEFAULT 0 CHECK(minimum_order_cents>=0)",
+        "shipping_fee_cents":"INTEGER NOT NULL DEFAULT 0 CHECK(shipping_fee_cents>=0)",
+        "free_shipping_from_cents":"INTEGER CHECK(free_shipping_from_cents>=0)",
+        "delivery_info":"TEXT NOT NULL DEFAULT ''"})
+
+def upgrade_orders(c):
+    add_columns(c,"orders",{
+        "subtotal_cents":"BIGINT CHECK(subtotal_cents>=0)",
+        "shipping_cents":"BIGINT NOT NULL DEFAULT 0 CHECK(shipping_cents>=0)",
+        "minimum_order_cents":"INTEGER NOT NULL DEFAULT 0 CHECK(minimum_order_cents>=0)",
+        "free_shipping_from_cents":"INTEGER CHECK(free_shipping_from_cents>=0)"})
+    # Historical totals were product-only. No retroactive shipping charges.
+    c.execute("UPDATE orders SET subtotal_cents=total_cents WHERE subtotal_cents IS NULL")
+
 
 class Conn:
     def __init__(self, con, pg):
@@ -167,7 +193,11 @@ CREATE TABLE IF NOT EXISTS orders (
  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenant_identity(id),
  call_id TEXT REFERENCES calls(id), customer_name TEXT NOT NULL, address TEXT NOT NULL,
  notes TEXT NOT NULL, total_cents BIGINT NOT NULL, status TEXT NOT NULL DEFAULT 'received',
- source TEXT NOT NULL, created BIGINT NOT NULL);
+ source TEXT NOT NULL, created BIGINT NOT NULL,
+ subtotal_cents BIGINT CHECK(subtotal_cents>=0),
+ shipping_cents BIGINT NOT NULL DEFAULT 0 CHECK(shipping_cents>=0),
+ minimum_order_cents INTEGER NOT NULL DEFAULT 0 CHECK(minimum_order_cents>=0),
+ free_shipping_from_cents INTEGER CHECK(free_shipping_from_cents>=0));
 CREATE TABLE IF NOT EXISTS order_items (
  order_id TEXT NOT NULL REFERENCES orders(id), sku TEXT NOT NULL, name TEXT NOT NULL,
  quantity INTEGER NOT NULL CHECK(quantity>0), price_cents INTEGER NOT NULL,

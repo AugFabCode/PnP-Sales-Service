@@ -3,6 +3,7 @@ import re
 import time
 import unicodedata
 from .catalog import all_products, money
+from .billing import bill, minimum_message, bill_message, shipping_policy
 from .security import uid
 from .search import lookup, sizes
 from .address import empty_address, format_address, parse_address, valid_address, capture_address, next_address_question, clean
@@ -21,7 +22,7 @@ def is_farewell(message):
     return bool(not message.rstrip().endswith("?") and (n in {"auf wiedersehen","auf wiederhören","tschüss","ciao","ich habe mich verwählt","gespräch beenden"} or re.search(r"\b(?:ich habe mich verwählt|ich hab mich verwählt|falsch verbunden)\b",n) or re.search(r"(?:[.!;,]\s*|\bdanke\s+)(?:auf wiedersehen|auf wiederhören|tschüss)[.!]*$",message.casefold())))
 
 def start_state():
-    return {"turn":0,"last_reply":"","stage":"product","cart":[],"selected":None,"last_product":None,"customer_name":"","address":"","address_draft":{},"address_check":"","notes":"","notes_decided":False,"info_remainder":"","product_choice":None,"product_options":[],"variant_blocked":[]}
+    return {"turn":0,"last_reply":"","stage":"product","cart":[],"selected":None,"last_product":None,"customer_name":"","address":"","address_draft":{},"address_check":"","notes":"","notes_decided":False,"info_remainder":"","product_choice":None,"product_options":[],"variant_blocked":[],"quoted_bill":None}
 
 def match_products(message,products):
     result=lookup(message,products)
@@ -42,9 +43,14 @@ def valid_name(s):
 
 def total(s):return sum(i["price_cents"]*i["quantity"] for i in s["cart"])
 
-def summary(s):
+def summary(s,tenant):
+    quote=bill(s["cart"],tenant)
+    if problem:=minimum_message(quote):
+        s["stage"]="more";s["quoted_bill"]=None;s["selected"]=None
+        return problem
+    s["quoted_bill"]=quote
     lines="; ".join(f'{i["quantity"]} Stück {i["name"]} (Artikel {i["sku"]}) zu {money(i["price_cents"])}' for i in s["cart"])
-    return f'Ihre Bestellung: {lines}. Warenwert: {money(total(s))}. Name: {s["customer_name"]}. Lieferadresse: {s["address"]}. Notiz: {s["notes"] or "keine"}. Ist alles richtig? Für Änderungen sagen Sie Name ändern, Adresse ändern oder Notiz ändern. Sagen Sie Bestellung bestätigen, um die Bestellung verbindlich aufzugeben.'
+    return f'Ihre Bestellung: {lines}. {bill_message(quote)} Name: {s["customer_name"]}. Lieferadresse: {s["address"]}. Notiz: {s["notes"] or "keine"}. Ist alles richtig? Für Änderungen sagen Sie Name ändern, Adresse ändern oder Notiz ändern. Sagen Sie Bestellung bestätigen, um die Bestellung verbindlich aufzugeben.'
 
 def note_question(s,tenant):
     s["stage"]="note_choice"
@@ -73,7 +79,7 @@ def complete_address(s,tenant,stage):
     s["address"]=format_address(s["address_draft"])
     s["address_draft"]={};s["address_check"]=""
     if stage=="address_edit":
-        s["stage"]="confirmation";return summary(s)
+        s["stage"]="confirmation";return summary(s,tenant)
     return "Lieferadresse: "+s["address"]+". "+note_question(s,tenant)
 
 def address_turn(s,tenant,raw,t,stage):
@@ -176,6 +182,8 @@ def respond(c,tenant,call,s,message,model_faq=None):
     if t in {"bestellung abbrechen","bestellung verwerfen","warenkorb leeren"}:
         s.update(start_state()|{"turn":s["turn"],"last_reply":s["last_reply"]})
         return "Der Warenkorb wurde verworfen. Welches Produkt interessiert Sie?"
+    if stage in {"product","quantity","more","confirmation"} and re.search(r"\b(?:versandkosten(?:pauschale|frei)?|mindestbestellwert|mindestwarenwert|mindestbestellung|lieferkosten|zustellkosten|versand und lieferung|kostenloser versand|versandkostenfrei|ab wann.*(?:versand|lieferung))\b",t):
+        return shipping_policy(tenant)
     if stage=="confirmation":
         if t in CONFIRM:
             current={p["sku"]:p for p in products}
@@ -190,12 +198,18 @@ def respond(c,tenant,call,s,message,model_faq=None):
                 p=current[i["sku"]]
                 if (i["price_cents"],i["name"])!=(p["price_cents"],p["name"]):
                     i.update(price_cents=p["price_cents"],name=p["name"]);changed=True
-            if changed:return "Das Sortiment wurde aktualisiert. Bitte prüfen Sie erneut. "+summary(s)
+            quote=bill(s["cart"],tenant)
+            if problem:=minimum_message(quote):
+                s["stage"]="more";s["quoted_bill"]=None;s["selected"]=None
+                return problem
+            if changed or s.get("quoted_bill")!=quote:
+                return "Die Bestellkonditionen wurden aktualisiert. Bitte prüfen Sie erneut. "+summary(s,tenant)
             oid=uid()
-            c.execute("INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?,?)",(oid,tenant["id"],call["id"],s["customer_name"],s["address"],s["notes"],total(s),"received",call["provider"],int(time.time())))
+            c.execute("INSERT INTO orders (id,tenant_id,call_id,customer_name,address,notes,total_cents,status,source,created,subtotal_cents,shipping_cents,minimum_order_cents,free_shipping_from_cents) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (oid,tenant["id"],call["id"],s["customer_name"],s["address"],s["notes"],quote["total_cents"],"received",call["provider"],int(time.time()),quote["subtotal_cents"],quote["shipping_cents"],quote["minimum_order_cents"],quote["free_shipping_from_cents"]))
             for i in s["cart"]:c.execute("INSERT INTO order_items VALUES (?,?,?,?,?)",(oid,i["sku"],i["name"],i["quantity"],i["price_cents"]))
             s.update(start_state()|{"turn":s["turn"],"last_reply":s["last_reply"]})
-            return "Ihre Bestellung wurde verbindlich aufgenommen. Bestellnummer: "+oid[:8]+". Vielen Dank!"
+            return "Ihre Bestellung wurde verbindlich aufgenommen. Bestellnummer: "+oid[:8]+". Gesamtbetrag: "+money(quote["total_cents"])+". Vielen Dank!"
         if t in {"name ändern","namen ändern","die name ändern","namä endan","namä enden"}:
             s["stage"]="name_edit";return "Wie lautet der richtige Name?"
         if t in ADDRESS_COMMANDS:return address_edit_start(s,t,"address_edit")
@@ -205,18 +219,18 @@ def respond(c,tenant,call,s,message,model_faq=None):
         name=re.sub(r"^(?:mein name ist|ich heiße|ich heisse|auf den namen)\s+","",raw,flags=re.I).strip(" .,!?:")
         if not valid_name(name):return "Bitte nennen Sie Ihren Vor- und Nachnamen."
         s["customer_name"]=name
-        if stage=="name_edit":s["stage"]="confirmation";return summary(s)
+        if stage=="name_edit":s["stage"]="confirmation";return summary(s,tenant)
         s["stage"]="address";s["address_draft"]={};s["address_check"]="";return "Bitte nennen Sie zuerst Straße und Hausnummer. Sie können auch die vollständige Lieferadresse nennen."
     if stage in {"address","address_edit"}:
         return address_turn(s,tenant,raw,t,stage)
     if stage=="note_choice":
         if t in ADDRESS_COMMANDS:return address_edit_start(s,t,"address")
         if t in YES:s["stage"]="note_text";return "Welche Zustellwünsche oder Sonderwünsche soll ich notieren?"
-        if t in NO:s["notes"]="";s["notes_decided"]=True;s["stage"]="confirmation";return summary(s)
+        if t in NO:s["notes"]="";s["notes_decided"]=True;s["stage"]="confirmation";return summary(s,tenant)
         return "Bitte antworten Sie zuerst mit Ja oder Nein. "+tenant["note_prompt"]
     if stage=="note_text":
         if t in CONFIRM or t in YES or not t or len(raw)>500:return "Bitte nennen Sie den vollständigen Notiztext (maximal 500 Zeichen)."
-        s["notes"]=raw;s["notes_decided"]=True;s["stage"]="confirmation";return summary(s)
+        s["notes"]=raw;s["notes_decided"]=True;s["stage"]="confirmation";return summary(s,tenant)
     # Resolve a suggested product explicitly before taking any quantity.
     choice=s.get("product_choice")
     options=s.get("product_options",[])
@@ -265,13 +279,19 @@ def respond(c,tenant,call,s,message,model_faq=None):
         return "Mehrere passende Produkte: "+"; ".join(p["name"]+" (Artikel "+p["sku"]+")" for p in shown)+". Welche Variante meinen Sie? Bitte nennen Sie den Namen oder die Artikelnummer."
     if matched and match.approximate:
         p=matched[0]
-        if stage=="confirmation" and not is_info:return "Bitte bestätigen oder korrigieren Sie Ihre Bestellung. "+summary(s)
+        if stage=="confirmation" and not is_info:return "Bitte bestätigen oder korrigieren Sie Ihre Bestellung. "+summary(s,tenant)
         clear_selection(s);s["last_product"]=None
         s["product_choice"]={"sku":p["sku"],"question":t if is_info else ""}
         return f'Meinen Sie {p["name"]}, Artikelnummer {p["sku"]}? Bitte bestätigen Sie mit Ja oder Nein.'
     if is_info and matched:return information_reply(s,matched[0],t)
-    if stage=="confirmation":return "Bitte bestätigen oder korrigieren Sie Ihre Bestellung. "+summary(s)
+    if stage=="confirmation":return "Bitte bestätigen oder korrigieren Sie Ihre Bestellung. "+summary(s,tenant)
     if (stage=="more" and t in NO) or (stage in {"product","more"} and s["cart"] and t in {"zur kasse","fertig","bestellung abschließen"}):
+        quote=bill(s["cart"],tenant)
+        if problem:=minimum_message(quote):
+            s["stage"]="more";s["selected"]=None;s["quoted_bill"]=None
+            return problem
+        if valid_name(s["customer_name"]) and valid_address(s["address"]) and s["notes_decided"]:
+            s["stage"]="confirmation";return summary(s,tenant)
         s["stage"]="name";return "Auf welchen vollständigen Namen darf ich die Bestellung aufnehmen?"
     if stage=="more" and t in YES:s["stage"]="product";return "Welches weitere Produkt möchten Sie bestellen?"
     if not matched and t in {"dieses produkt bestellen","das produkt bestellen","das möchte ich bestellen","ich möchte das bestellen"}:

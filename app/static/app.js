@@ -36,10 +36,16 @@ function render(){
   for(const a of d.calls.slice(0,5)){const r=el("div",undefined,"list-row");r.append(el("div",a.provider==="twilio"?"Telefonanruf":"Browser-Test"),el("p",new Date(a.started*1000).toLocaleString("de-AT")));calls.append(r);}
   const faqs=$("faqList");faqs.replaceChildren();if(!d.faqs.length)faqs.append(el("p","Noch keine Wissenseinträge.","muted"));
   for(const f of d.faqs){const row=el("div",undefined,"list-row"),info=el("div"),actions=el("div",undefined,"row-actions");info.append(el("strong",f.question),el("p",f.answer));actions.append(btn("Bearbeiten",()=>{editing=f.id;$("faqForm").elements.question.value=f.question;$("faqForm").elements.answer.value=f.answer;$("faqReset").hidden=false;$("faqSave").textContent="Änderungen speichern";$("faqForm").scrollIntoView({behavior:"smooth"});}),btn("Löschen",async()=>{if(confirm("Wissenseintrag löschen?")){await api("/api/faqs/"+f.id,"DELETE");await refresh();}}));row.append(info,actions);faqs.append(row);}
-  $("settingsForm").elements.name.value=t.name;
+  const settings=$("settingsForm").elements;settings.name.value=t.name;
+  settings.minimum_order_eur.value=centInput(t.minimum_order_cents??0);
+  settings.shipping_fee_eur.value=centInput(t.shipping_fee_cents??0);
+  settings.free_shipping_from_eur.value=t.free_shipping_from_cents==null?"":centInput(t.free_shipping_from_cents);
+  settings.delivery_info.value=t.delivery_info||"";
   if(!dialogDirty)for(const key of ["greeting","note_prompt","farewell"])$("dialogForm").elements[key].value=t[key];
   renderOrders();renderCatalog();
 }
+function centInput(cents){return (cents/100).toFixed(2).replace(".",",");}
+function parseEuro(value,optional=false){const raw=value.trim();if(!raw&&optional)return null;if(!/^\d{1,7}([.,]\d{1,2})?$/.test(raw))throw new Error("Bitte Eurobeträge mit maximal zwei Nachkommastellen eingeben.");const [whole,fraction=""]=raw.replace(",",".").split(".");return Number(whole)*100+Number(fraction.padEnd(2,"0"));}
 function eur(cents){return new Intl.NumberFormat("de-AT",{style:"currency",currency:"EUR"}).format(cents/100);}
 function renderCatalog(){
  const root=$("catalogList");root.replaceChildren();
@@ -53,6 +59,10 @@ function renderOrders(){
  for(const o of dashboard.orders){
   const card=el("article",undefined,"order-card"),head=el("div",undefined,"section-head"),info=el("div");
   info.append(el("h3",o.customer_name),el("p","Nr. "+o.id.slice(0,8)+" · "+new Date(o.created*1000).toLocaleString("de-AT"),"muted"));head.append(info,el("strong",eur(o.total_cents)));card.append(head,el("p",o.address),el("p","Notiz: "+(o.notes||"—")));
+  const breakdown=el("div",undefined,"order-billing");breakdown.append(el("p","Warenwert: "+eur(o.subtotal_cents??o.total_cents)),el("p","Versandkosten: "+eur(o.shipping_cents??0)),el("strong","Gesamtbetrag: "+eur(o.total_cents)));
+  if(o.minimum_order_cents)breakdown.append(el("p","Mindestbestellwert: "+eur(o.minimum_order_cents),"muted"));
+  if(o.free_shipping_from_cents!=null)breakdown.append(el("p","Versandkostenfrei ab "+eur(o.free_shipping_from_cents),"muted"));
+  card.append(breakdown);
   const list=el("ul");for(const i of o.items)list.append(el("li",i.quantity+" × "+i.name+" · "+i.sku+" · "+eur(i.price_cents)));card.append(list);
   const label=el("label","Status"),select=el("select");for(const [v,t] of Object.entries(statuses)){const opt=el("option",t);opt.value=v;opt.selected=v===o.status;select.append(opt);}
   select.onchange=action(async()=>{await api("/api/orders/"+o.id+"/status","PUT",{status:select.value});await refresh();notice("Status aktualisiert.");});label.append(select);card.append(label);root.append(card);
@@ -91,7 +101,7 @@ $("docForm").onsubmit=action(async()=>{const file=$("doc").files[0];if(!file)ret
 $("docCommit").onclick=action(async()=>{const result=await api("/api/documents/commit","POST",{name:docName,text:$("docText").value});$("docReview").hidden=true;$("docForm").reset();await refresh();notice(result.imported+" Wissensabschnitte importiert.");});
 $("dialogForm").oninput=()=>{dialogDirty=true;};
 $("dialogForm").onsubmit=action(async e=>{const data=Object.fromEntries(new FormData(e.target));await api("/api/knowledge/dialog","POST",data);dialogDirty=false;await refresh();notice("Gesprächsbausteine gespeichert.");});
-$("settingsForm").onsubmit=action(async e=>{await api("/api/settings","POST",Object.fromEntries(new FormData(e.target)));await refresh();notice("Einstellungen gespeichert.");});
+$("settingsForm").onsubmit=action(async e=>{const f=e.target.elements;await api("/api/settings","POST",{name:f.name.value,minimum_order_cents:parseEuro(f.minimum_order_eur.value),shipping_fee_cents:parseEuro(f.shipping_fee_eur.value),free_shipping_from_cents:parseEuro(f.free_shipping_from_eur.value,true),delivery_info:f.delivery_info.value});await refresh();notice("Einstellungen gespeichert.");});
 function append(text,who){const container=$("messages");container.append(el("div",text,"message "+who));container.scrollTop=container.scrollHeight;}
 function controls(){const active=!!call;const voice=!!dashboard?.oga_voice;$("startCall").disabled=active||busy;$("endCall").disabled=!active||busy;$("message").disabled=!active||busy||!!recorder;$("send").disabled=!active||busy||!!recorder;$("record").disabled=!active||busy||!voice;$("readReply").disabled=!active||busy||!voice||!!recorder;const addressConfirm=active&&noteStage==="address_confirmation";const choice=active&&(noteStage==="choice"||addressConfirm);$("noteYes").textContent=addressConfirm?"Ja, Adresse stimmt":"Ja, Notiz aufnehmen";$("noteNo").textContent=addressConfirm?"Nein, korrigieren":"Nein, ohne Notiz";$("noteStage").hidden=!active||!noteStage;$("noteActions").hidden=!choice;$("noteYes").disabled=!choice||busy||!!recorder;$("noteNo").disabled=!choice||busy||!!recorder;const correction=active&&noteStage==="confirmation";$("correctionActions").hidden=!correction;$("nameEdit").disabled=!correction||busy||!!recorder;$("noteEdit").disabled=!correction||busy||!!recorder;$("addressEdit").disabled=!correction||busy||!!recorder;$("confirmOrder").disabled=!correction||busy||!!recorder;$("noteStageLabel").textContent=noteStage==="name_correction"?"Richtigen Namen sprechen oder eingeben.":noteStage==="address_correction"?"Zu korrigierendes Adressfeld sprechen oder eingeben.":addressConfirm?"Lieferadresse prüfen und bestätigen.":noteStage==="address_capture"?"Fehlende Adressdaten sprechen oder eingeben.":choice?"Zuerst Ja oder Nein wählen.":noteStage==="text"?"Notiz jetzt sprechen oder eingeben.":noteStage==="confirmation"?"Bestelldaten einschließlich Notiz prüfen und bestätigen.":"";}
 function stopMedia(){if(recorder&&recorder.state!=="inactive"){recorder.onstop=null;recorder.stop();}recorder=null;if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;$("record").textContent="🎙 Aufnahme starten";if(audioPlayer){audioPlayer.pause();audioPlayer=null;}}

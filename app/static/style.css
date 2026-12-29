@@ -37,3 +37,5 @@
 }
 .order-card{margin:12px 0;border:1px solid #d6e0e0;padding:16px;border-radius:12px}
 .note-stage{display:grid;gap:8px;margin:12px 0;padding:12px 14px;background:#eef5f1;border:1px solid #c8ded4;border-radius:9px;font-size:13px}.note-stage strong{color:var(--ink)}
+
+.order-billing{border-top:1px solid #d6e0e0;margin:10px 0;padding-top:10px}.order-billing p{margin:4px 0}.order-billing strong{display:block;margin-top:8px}

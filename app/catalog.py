@@ -128,10 +128,12 @@ def order_rows(c,tid):
 def export_orders(rows):
     out=io.StringIO(newline="")
     writer=csv.writer(out,delimiter=";")
-    writer.writerow(["Bestellnummer","Name","Adresse","Artikelnummer","Produktname","Menge","Einzelpreis_EUR","Gesamtpreis_EUR","Notiz","Status","Herkunft"])
+    writer.writerow(["Bestellnummer","Name","Adresse","Artikelnummer","Produktname","Menge","Einzelpreis_EUR","Gesamtpreis_EUR","Notiz","Status","Herkunft","Warenwert_Bestellung_EUR","Versandkosten_Bestellung_EUR","Endbetrag_Bestellung_EUR","Mindestbestellwert_EUR","Versandkostenfrei_ab_EUR"])
     def safe(v):
         return "'"+v if isinstance(v,str) and v.lstrip().startswith(("=","+","-","@","\t","\r")) else v
     for o in rows:
-        for item in o["items"]:
-            writer.writerow([safe(v) for v in (o["id"],o["customer_name"],o["address"],item["sku"],item["name"],item["quantity"],f'{item["price_cents"]/100:.2f}',f'{item["quantity"]*item["price_cents"]/100:.2f}',o["notes"],o["status"],o["source"])])
+        for idx,item in enumerate(o["items"]):
+            def euro(cents):return f"{cents//100}.{cents%100:02d}" if cents is not None else ""
+            quote=(euro(o["subtotal_cents"] if o.get("subtotal_cents") is not None else o["total_cents"]),euro(o.get("shipping_cents",0)),euro(o["total_cents"]),euro(o.get("minimum_order_cents",0)),euro(o.get("free_shipping_from_cents"))) if idx==0 else ("",)*5
+            writer.writerow([safe(v) for v in (o["id"],o["customer_name"],o["address"],item["sku"],item["name"],item["quantity"],f'{item["price_cents"]/100:.2f}',f'{item["quantity"]*item["price_cents"]/100:.2f}',o["notes"],o["status"],o["source"],*quote)])
     return "\ufeff"+out.getvalue()
