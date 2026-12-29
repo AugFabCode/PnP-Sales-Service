@@ -5,7 +5,7 @@ import unicodedata
 from .catalog import all_products, money
 from .billing import bill, minimum_message, bill_message, shipping_policy
 from .security import uid
-from .search import lookup, sizes
+from .search import lookup, sizes, tokens, article_code, related_variant, Match
 from .address import empty_address, format_address, parse_address, valid_address, capture_address, next_address_question, clean
 
 def norm(s):
@@ -22,7 +22,7 @@ def is_farewell(message):
     return bool(not message.rstrip().endswith("?") and (n in {"auf wiedersehen","auf wiederhören","tschüss","ciao","ich habe mich verwählt","gespräch beenden"} or re.search(r"\b(?:ich habe mich verwählt|ich hab mich verwählt|falsch verbunden)\b",n) or re.search(r"(?:[.!;,]\s*|\bdanke\s+)(?:auf wiedersehen|auf wiederhören|tschüss)[.!]*$",message.casefold())))
 
 def start_state():
-    return {"turn":0,"last_reply":"","stage":"product","cart":[],"selected":None,"last_product":None,"customer_name":"","address":"","address_draft":{},"address_check":"","notes":"","notes_decided":False,"info_remainder":"","product_choice":None,"product_options":[],"variant_blocked":[],"quoted_bill":None}
+    return {"turn":0,"last_reply":"","stage":"product","cart":[],"selected":None,"last_product":None,"customer_name":"","address":"","address_draft":{},"address_check":"","notes":"","notes_decided":False,"info_remainder":"","product_choice":None,"product_options":[],"variant_blocked":[],"variant_family":[],"variant_size":"","quoted_bill":None}
 
 def match_products(message,products):
     result=lookup(message,products)
@@ -135,21 +135,36 @@ def read_information(s,text):
     s["info_remainder"]=text[boundary:].lstrip()
     return text[:boundary]+" … Sagen Sie weiterlesen für den nächsten Abschnitt."
 
-def select_product(s,p):
-    if p["sku"] in s.get("variant_blocked",[]):
-        clear_selection(s)
-        return "Für die gewünschte Größe ist diese Artikelnummer nicht eindeutig. Bitte nennen Sie die Artikelnummer der konkreten Variante."
-    # Explicit parent-variant notices, or several packaged amounts matched to
-    # yield in the description: no invented variant price from a generic row.
-    desc=p.get("description","")
+def is_variant_parent(p):
+    desc=p.get("description","")+" "+p.get("additional_info","")
     pack_sizes=set()
-    for m in re.finditer(r"(?<!\w)\d+(?:[.,]\d+)?\s*(?:kg|g|l|ml)\s*=",desc,re.I):
+    for m in re.finditer(r"(?<!\w)\d+(?:[.,]\d+)?\s*(?:kg|g|l|ml)\s*(?:=|für ca\.)",desc,re.I):
         pack_sizes.update(sizes(m[0]))
-    if (re.search(r"bitte\s+produktvariante\s+wählen",desc,re.I) or (not sizes(p["name"]) and len(pack_sizes)>1)):
-        clear_selection(s)
-        s["variant_blocked"]=[p["sku"]]
-        return f'{p["name"]} ist als Produkt mit Varianten hinterlegt. Bitte nennen Sie die Artikelnummer der konkreten Größe; eine eindeutige Variante mit Preis ist erforderlich.'
-    s["variant_blocked"]=[]
+    return bool(re.search(r"bitte\s+produktvariante\s+wählen",desc,re.I) or
+                (not sizes(p["name"]) and (len(pack_sizes)>1 or (re.fullmatch(r"V\d+",p["sku"],re.I) and len(desc.strip())>=80 and desc.strip()[:40] in desc.strip()[40:]))))
+
+def remember_variants(s,products,requested=""):
+    clear_selection(s)
+    s["variant_family"]=[p["sku"] for p in products]
+    s["variant_blocked"]=[p["sku"] for p in products]
+    s["variant_size"]=requested
+
+def reset_variants(s):
+    s["variant_family"]=[];s["variant_blocked"]=[];s["variant_size"]=""
+
+def missing_variant(s,products,requested):
+    remember_variants(s,products,requested)
+    names="; ".join(p["name"] for p in products[:3])
+    return "Für die gewünschte Größe ist kein eigener Artikel mit eindeutigem Preis hinterlegt. Gefunden: "+names+". Bitte nennen Sie die Artikelnummer dieser Größe oder wählen Sie ein anderes Produkt."
+
+def select_product(s,p):
+    if p["sku"] in s.get("variant_blocked",[]) or is_variant_parent(p):
+        old_size=s.get("variant_size","") if p["sku"] in s.get("variant_family",[]) else ""
+        remember_variants(s,[p],old_size)
+        if old_size:
+            return f'{p["name"]} ist ein Sammelartikel. Bitte nennen Sie die Artikelnummer der konkreten Größe.'
+        return f'{p["name"]} ist als Produkt mit Varianten hinterlegt. Welche Packungsgröße möchten Sie? Eine eigene Artikelnummer mit Preis ist erforderlich.'
+    reset_variants(s)
     s["selected"]=p["sku"];s["last_product"]=p["sku"];s["stage"]="quantity"
     s["product_choice"]=None;s["product_options"]=[]
     return f'{p["name"]}, Artikelnummer {p["sku"]}, Einzelpreis {price_label(p).rstrip(".")}. Wie viele Stück möchten Sie bestellen?'
@@ -161,7 +176,9 @@ def information_reply(s,p,t):
     elif re.search(r"beschreibung",t):
         result=p["description"] or "Keine Beschreibung hinterlegt."
     elif re.search(r"preis|kostet|kosten|teuer|netto|brutto|mwst",t):
-        if re.search(r"netto|ohne mwst",t):
+        if is_variant_parent(p):
+            result="Für dieses Variantenprodukt ist erst nach Auswahl einer konkreten Artikelnummer ein eindeutiger Preis verfügbar."
+        elif re.search(r"netto|ohne mwst",t):
             result=("Der Nettopreis beträgt "+money(p["net_price_cents"])+" ohne MwSt." if p.get("net_price_cents") is not None else "Ein separater Nettopreis ist nicht hinterlegt.")
         else:result="Der Einzelpreis beträgt "+price_label(p).rstrip(".")+"."
     else:result=" ".join(x for x in (p["description"],p["additional_info"]) if x) or "Keine näheren Informationen hinterlegt."
@@ -259,11 +276,38 @@ def respond(c,tenant,call,s,message,model_faq=None):
         return add_item(s,selected,n)
     match=lookup(raw,products)
     matched=match.candidates
+    families=[p for p in products if p["sku"] in s.get("variant_family",[])]
+    code=article_code(raw)
+    if stage!="confirmation" and families and sizes(raw) and not tokens(raw):
+        # Keep the chosen product family across size-only turns.
+        requested=sizes(raw)
+        matched=[p for p in products if not is_variant_parent(p) and requested<=sizes(p["name"])
+                 and any(related_variant(f,p) for f in families)]
+        if not matched:return missing_variant(s,families,raw)
+        s["variant_size"]=raw
+        match=Match(matched,approximate=True)
+    elif stage!="confirmation" and families and code:
+        if not matched:
+            return f"Artikelnummer {code} ist nicht im importierten Sortiment hinterlegt. Bitte nennen Sie eine hinterlegte Variantenartikelnummer oder ein anderes Produkt."
+        # An exact SKU is authoritative, but never silently substitute a
+        # different size or product while a variant is being requested.
+        requested=sizes(s.get("variant_size",""))
+        if any(not any(related_variant(f,p) or f["sku"]==p["sku"] for f in families)
+               or (requested and not requested<=sizes(p["name"]) and not is_variant_parent(p))
+               for p in matched):
+            reset_variants(s)
+            clear_selection(s)
+            if len(matched)==1:
+                p=matched[0]
+                s["product_choice"]={"sku":p["sku"],"question":""}
+                return f'Artikelnummer {p["sku"]} gehört zu {p["name"]}. Möchten Sie stattdessen diesen Artikel? Bitte bestätigen Sie mit Ja oder Nein.'
+    elif matched and not match.missing_size:
+        reset_variants(s)
     if match.missing_size:
         clear_selection(s);s["last_product"]=None
-        s["variant_blocked"]=[p["sku"] for p in matched]
-        names="; ".join(p["name"] for p in matched[:3])
-        return "Für die gewünschte Größe ist kein eigener Artikel mit eindeutigem Preis hinterlegt. Gefunden: "+names+". Bitte nennen Sie die Artikelnummer dieser Größe. Ohne eindeutige Variante nehme ich keine Bestellung dafür auf."
+        return missing_variant(s,matched,raw)
+    if stage!="confirmation" and code and not matched and stage!="quantity":
+        return f"Artikelnummer {code} ist nicht im importierten Sortiment hinterlegt. Bitte prüfen Sie die Artikelnummer."
     is_info=bool(INFO.search(t))
     # A previous product must not be substituted for an unknown explicitly named item.
     if is_info and not matched:

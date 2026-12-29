@@ -37,7 +37,42 @@ class SearchTest(unittest.TestCase):
         self.assertTrue(self.match("Reinmacher Universal 10 Kilo").missing_size)
         self.assertEqual(self.match("Artikelnummer 66953").candidates[0]["sku"],"66953")
 
+    def test_variant_speech_and_exact_article_code(self):
+        r=self.match("Einmal rein machen. Klassik 15 Kilogramm.")
+        self.assertTrue(r.missing_size)
+        self.assertEqual([p["sku"] for p in r.candidates],["V21006"])
+        extra=parse_catalog((CAT+"Reinmacher Color Gel 3 l\t21315\t12,75\t10,63\t\t\t\nReinmacher Color Pulver\tV21206\t19,95\t16,63\t\t\t\nReinmacher Chlorosan Waschmittelzusatz 12 kg\t21160\t10,00\t\t\t\t\n").encode())
+        self.assertEqual({p["sku"] for p in lookup("Einmal Rheinmacher, Colour.",extra).candidates},{"21315","V21206"})
+        self.assertFalse(lookup("21.015",extra).candidates)
+
 class SearchFlowTest(unittest.TestCase):
+    def test_variant_context_and_priced_row(self):
+        for has_variant in (False,True):
+            with self.subTest(has_variant=has_variant),tempfile.TemporaryDirectory() as temp,patch.dict(os.environ,{"APP_ENV":"local","PHONE_PROVIDER":"demo","SIGNUP_TOKEN":"","OGA_BASE_URL":""}):
+                with TestClient(create_app(os.getenv("TEST_DATABASE_URL") or "sqlite:///"+temp+"/sales.db")) as c:
+                    r=c.post("/api/register",json={"name":"Test","email":os.urandom(8).hex()+"@example.test","password":"testpasswd123"})
+                    h={"X-CSRF-Token":r.json()["csrf"]}
+                    # Synthetic size, SKU and price for positive-path tests only.
+                    catalog=CAT+("Reinmacher Classic 15 kg\t21015\t42,00\t35,00\t\t\t\n" if has_variant else "")
+                    r=c.post("/api/catalog/import",headers=h,files={"file":("catalog.tsv",catalog.encode(),"text/tab-separated-values")})
+                    self.assertEqual(r.json()["imported"],6+has_variant)
+                    cid=c.post("/api/test-calls",headers=h).json()["id"]
+                    def chat(text):return c.post(f"/api/test-calls/{cid}/message",headers=h,json={"message":text}).json()
+                    self.assertIn("Packungsgröße",chat("V21006")["reply"])
+                    r=chat("15 Kilogramm")
+                    self.assertIsNone(r["pending"])
+                    if has_variant:
+                        self.assertIn("21015",r["reply"])
+                        self.assertIn("Ja oder Nein",r["reply"])
+                        self.assertIn("42,00 Euro",chat("21.015")["reply"])
+                        self.assertEqual(chat("1")["pending"][0]["sku"],"21015")
+                    else:
+                        self.assertIn("kein eigener Artikel",r["reply"])
+                        self.assertIn("21015 ist nicht im importierten Sortiment",chat("21.015")["reply"])
+                        self.assertIn("kein eigener Artikel",chat("15 kg")["reply"])
+                        self.assertIsNone(chat("V21006")["pending"])
+                        self.assertIn("9,90 Euro",chat("Reisstrohbesen 5-Naht mit Stiel lackiert")["reply"])
+
     def test_real_transcript_and_binding_order(self):
         with tempfile.TemporaryDirectory() as temp,patch.dict(os.environ,{"APP_ENV":"local","PHONE_PROVIDER":"demo","SIGNUP_TOKEN":"","OGA_BASE_URL":""}):
             with TestClient(create_app(os.getenv("TEST_DATABASE_URL") or "sqlite:///"+temp+"/sales.db")) as c:

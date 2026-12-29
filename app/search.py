@@ -10,8 +10,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from difflib import SequenceMatcher
 
-STOP=set("ich hätte hat haben wurde würde möchte moechte gern gerne bitte brauche benötige benoetige suche will kaufen bestellen bestellung ein eine einen den die das der dem des von für fuer zum zur zu mit auf welche welcher welches was wie viel kostet kosten preis nettopreis bruttopreis netto brutto mwst beschreibung produktbeschreibung information informationen zusatzinformationen details erzählen vorlesen nennen sie mir kannst du können gelesen mehr weitere zusätzliche und oder artikel artikelnummer produkt".split())
-ALIASES={"klassik":"classic","klassic":"classic"}
+STOP=set("ich hätte hat haben wurde würde möchte moechte gern gerne bitte brauche benötige benoetige suche will kaufen bestellen bestellung ein einmal einmalig eine einen den die das der dem des von für fuer zum zur zu mit auf welche welcher welches was wie viel kostet kosten preis nettopreis bruttopreis netto brutto mwst beschreibung produktbeschreibung information informationen zusatzinformationen details erzählen vorlesen nennen sie mir kannst du können gelesen mehr weitere zusätzliche und oder artikel artikelnummer produkt".split())
+ALIASES={"klassik":"classic","klassic":"classic","colour":"color","kolor":"color"}
 DIGITS={"null":"0","eins":"1","ein":"1","zwei":"2","drei":"3","vier":"4","fünf":"5","sechs":"6","sieben":"7","acht":"8","neun":"9"}
 UNITS={"kg":("mass",1000),"kilo":("mass",1000),"kilogramm":("mass",1000),"g":("mass",1),"gramm":("mass",1),
        "l":("volume",1000),"liter":("volume",1000),"ml":("volume",1),"milliliter":("volume",1),
@@ -33,11 +33,34 @@ def sizes(text):
 
 def tokens(text):
     # Measurement is compared separately. Numerals such as 4/5-Naht remain.
-    words=normalize(SIZE.sub(" ",text)).split()
+    subject=normalize(SIZE.sub(" ",text))
+    # Common STT segmentations/spellings; apply equally to catalog and query.
+    subject=re.sub(r"\b(?:rein|rhein|rain)\s*(?:macher|machen)\b","reinmacher",subject)
+    words=subject.split()
     return [fold(ALIASES.get(w,w)) for w in words if w not in STOP and fold(w) not in STOP]
 
 def sku_key(value):
     return "".join(normalize(value).split())
+
+def article_code(message):
+    """Recognize an article number without guessing digits or stripping zeros."""
+    if sizes(message):return ""
+    q=normalize(message)
+    explicit=re.fullmatch(r"(?:artikelnummer|artikel nr|artikel) (.+)",q)
+    parts=(explicit[1] if explicit else q).split()
+    if parts and all(x in DIGITS or x.isdigit() for x in parts):
+        return "".join(DIGITS.get(x,x) for x in parts)
+    if explicit and parts and any(ch.isdigit() for ch in explicit[1]):
+        return sku_key(explicit[1])
+    if re.fullmatch(r"[a-z]+ ?[0-9]+",q):return sku_key(q)
+    return ""
+
+def related_variant(parent, product):
+    # A size alone must not switch product families. Allow a full or shortened
+    # name only when the ordered canonical name tokens form a shared prefix.
+    a,b=tokens(parent["name"]),tokens(product["name"])
+    common=min(len(a),len(b))
+    return common>=2 and a[:common]==b[:common]
 
 @dataclass
 class Match:
@@ -64,7 +87,7 @@ def lookup(message,products):
         if key and any(ch.isdigit() for ch in key):
             by_code=[p for p in products if key==sku_key(p["sku"])]
             if by_code:return Match(by_code)
-        if explicit and spoken and any(ch.isdigit() for ch in sku_text):return Match([])
+        if article_code(message):return Match([])
     exact=[p for p in products if q==normalize(p["name"])]
     if exact:return Match(exact)
     utterance=tokens(message)
@@ -96,7 +119,7 @@ def lookup(message,products):
     def ranked(items):
         if not items:return []
         best=max(score for score,_ in items)
-        return [p for score,p in sorted(items,key=lambda item:(-item[0],item[1]["name"],item[1]["sku"])) if score>=best-.06]
+        return [p for score,p in sorted(items,key=lambda item:(-item[0],item[1]["name"],item[1]["sku"])) if score>=best-.06 and (best<.95 or score>=.95)]
     if good:
         hits=ranked(good)
         # Exact (non-approximate) full name within a sentence only if normalized
