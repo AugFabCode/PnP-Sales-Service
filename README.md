@@ -34,13 +34,13 @@ Entweder einen gültigen OGA-Token oder OGA-Benutzername plus Passwort verwenden
 
 ## Sortiment und Wissensbasis
 
-Unter Wissensbasis die Vorlage laden oder [examples/sortiment.csv](examples/sortiment.csv) verwenden. CSV UTF-8 (auch mit BOM), Semikolon oder Komma; bei Komma als Trennzeichen dezimale Kommas in Anführungszeichen. Exakte Spalten:
+Unter Wissensbasis die Vorlage laden oder [examples/sortiment.csv](examples/sortiment.csv) verwenden. CSV UTF-8 (auch mit BOM), Windows-1252 oder UTF-16 mit BOM, Semikolon, Komma oder Tab; bei Komma als Trennzeichen dezimale Kommas in Anführungszeichen. Pflichtspalten (Reihenfolge frei, Schreibweise „Zusätzliche Informationen“ ebenfalls erlaubt):
 
 | Produktname | Artikelnummer | Preis | Beschreibung | Zusaetzliche_Informationen |
 |---|---|---|---|---|
 | Kaffee Arabica | 0012 | 12,90 | 500 Gramm ganze Bohnen | Bio. Kühl und trocken lagern. |
 
-Artikelnummern als Text speichern (Excel darf führende Nullen nicht entfernen). Eindeutige Artikelnummer je Sortiment, alphanumerisch mit Punkt, Bindestrich, Unterstrich oder Slash, max. 40 Zeichen. Preis ist der vom Betrieb eingetragene Einzelpreis in EUR (max. zwei Nachkommastellen; keine automatische Steuer-/Versandkostenberechnung). Name max. 120, Beschreibung und Zusatzinformation je 1200 Zeichen. Maximal 5000 Produkte bzw. 2 MB. Ein geprüfter Import ersetzt das komplette Sortiment **atomar**; bereits bestätigte Bestellpositionen bleiben unverändert. Beschreibungen werden als Daten, nicht als Anweisungen behandelt.
+Artikelnummern als Text speichern (Excel darf führende Nullen nicht entfernen). Eindeutige Artikelnummer je Sortiment, alphanumerisch mit Punkt, Bindestrich, Unterstrich oder Slash, max. 40 Zeichen. Preis ist der vom Betrieb eingetragene Einzelpreis in EUR (max. zwei Nachkommastellen). Deutschsprachige Shop-Exporte wie `€7,80mit MwSt.€6,50ohne MwSt.` speichern beide Werte getrennt; der **Bruttopreis** ist der Warenwert für Bestellungen. Auf Anfrage kann der Nettopreis vorgelesen werden. Ein einzelner unbeschrifteter Preis bleibt wie bisher der Verkaufspreis; der Nettopreis wird nicht erfunden. Mehrdeutige oder reine Nettopreise werden abgewiesen. Deutsche Tausenderbeträge wie `1.234,56 €` sind unterstützt. Eine optionale Spalte `URL` (HTTP(S), nur gespeichert/angezeigt, nicht aufgerufen) bleibt erhalten. Name max. 120, Beschreibung und Zusatzinformation je 12000 Zeichen. Lange Produkttexte werden mit „weiterlesen“ abschnittsweise vorgelesen; die Originaltexte bleiben komplett erhalten. Maximal 5000 Produkte bzw. 2 MB. Ein geprüfter Import ersetzt das komplette Sortiment **atomar**; bereits bestätigte Bestellpositionen bleiben unverändert. Beschreibungen werden als Daten, nicht als Anweisungen behandelt.
 
 Die Wissensbasis enthält zusätzlich bearbeitbare Begrüßung, Ja/Nein-Notizfrage für Zustell-/Sonderwünsche, Verabschiedung und allgemeine FAQs. Persönliche Zustellnotizen werden bewusst nur bei der jeweiligen Bestellung gespeichert, nicht in der wiederverwendbaren FAQ-Wissensbasis.
 

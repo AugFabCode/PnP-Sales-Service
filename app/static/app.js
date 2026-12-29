@@ -43,8 +43,8 @@ function render(){
 function eur(cents){return new Intl.NumberFormat("de-AT",{style:"currency",currency:"EUR"}).format(cents/100);}
 function renderCatalog(){
  const root=$("catalogList");root.replaceChildren();
- for(const p of dashboard.products){const tr=el("tr");for(const v of [p.name,p.sku,eur(p.price_cents),p.description,p.additional_info])tr.append(el("td",v));root.append(tr);}
- if(!dashboard.products.length){const tr=el("tr"),td=el("td","Noch kein Sortiment importiert.");td.colSpan=5;tr.append(td);root.append(tr);}
+ for(const p of dashboard.products){const tr=el("tr");for(const v of [p.name,p.sku,eur(p.price_cents),p.net_price_cents==null?"—":eur(p.net_price_cents),p.description,p.additional_info,p.url||"—"])tr.append(el("td",v));root.append(tr);}
+ if(!dashboard.products.length){const tr=el("tr"),td=el("td","Noch kein Sortiment importiert.");td.colSpan=7;tr.append(td);root.append(tr);}
 }
 function renderOrders(){
  const root=$("orderList");root.replaceChildren();

@@ -5,31 +5,96 @@ import re
 from decimal import Decimal
 
 HEADERS=("Produktname","Artikelnummer","Preis","Beschreibung","Zusaetzliche_Informationen")
+OPTIONAL=("URL",)
+MAX_TEXT=12000
+
+def header_key(value):
+    import unicodedata
+    value=unicodedata.normalize("NFKC",value).strip().casefold()
+    return re.sub(r"[ _-]+","",value.replace("ä","ae"))
+
+HEADER_MAP={header_key(k):k for k in HEADERS+OPTIONAL}
+HEADER_MAP.update({"produkturl":"URL","produktlink":"URL","link":"URL"})
+
+# Ambiguous amounts (e.g. 1.234 with no decimal comma) are not guessed.
+AMOUNT=r"(?:[0-9]{1,3}(?:\.[0-9]{3})+,[0-9]{1,2}|[0-9]{1,7}(?:[.,][0-9]{1,2})?)"
+CURRENCY=r"(?:€|EUR)"
+PRICETOKEN=rf"(?:{CURRENCY}\s*)?(?P<amount>{AMOUNT})(?:\s*{CURRENCY})?"
+GROSS=r"(?:mit\s*MwSt\.?|inkl(?:usive)?\.?\s*MwSt\.?|brutto)"
+NET=r"(?:ohne\s*MwSt\.?|exkl(?:usive)?\.?\s*MwSt\.?|netto)"
+
+def cents(amount):
+    if "," in amount:
+        amount=amount.replace(".","").replace(",",".")
+    number=int(Decimal(amount)*100)
+    if not 0<=number<=999999999:raise ValueError("Preis außerhalb des zulässigen Bereichs.")
+    return number
+
+def parse_price(value):
+    value=re.sub(r"\s+"," ",value.strip())
+    # Extract labeled amounts in either order; require the entire field to match.
+    first=rf"(?P<first>{AMOUNT})"
+    second=rf"(?P<second>{AMOUNT})"
+    def token(amount):return rf"(?:{CURRENCY}\s*)?{amount}(?:\s*{CURRENCY})?"
+    for labels,reverse in (((GROSS,NET),False),((NET,GROSS),True)):
+        m=re.fullmatch(token(first)+r"\s*"+labels[0]+r"\s*(?:[/|;]\s*)?"+token(second)+r"\s*"+labels[1],value,re.I)
+        if m:
+            a,b=cents(m["first"]),cents(m["second"])
+            gross,net=(b,a) if reverse else (a,b)
+            if net>gross:raise ValueError("Nettopreis darf nicht über dem Bruttopreis liegen.")
+            return gross,net
+    m=re.fullmatch(PRICETOKEN+rf"(?:\s*{GROSS})?",value,re.I)
+    if m:return cents(m["amount"]),None
+    raise ValueError("Ungültiger oder mehrdeutiger Preis. Bitte einen Eurobetrag oder eindeutig beschriftete Brutto-/Nettopreise angeben.")
 
 def parse_catalog(raw: bytes):
     if not raw or len(raw)>2_000_000:raise ValueError("CSV muss zwischen 1 Byte und 2 MB groß sein.")
-    try:text=raw.decode("utf-8-sig")
-    except UnicodeDecodeError:raise ValueError("Bitte CSV als UTF-8 speichern.")
-    first=text.splitlines()[0] if text.splitlines() else ""
-    delimiter=";" if first.count(";")==4 else ","
-    reader=csv.DictReader(io.StringIO(text,newline=""),delimiter=delimiter,strict=True)
-    if tuple(reader.fieldnames or [])!=HEADERS:
-        raise ValueError("CSV-Spalten müssen exakt lauten: "+", ".join(HEADERS))
+    try:
+        if raw.startswith((b"\xff\xfe",b"\xfe\xff")):text=raw.decode("utf-16")
+        else:
+            try:text=raw.decode("utf-8-sig")
+            except UnicodeDecodeError:text=raw.decode("cp1252")
+    except UnicodeDecodeError:raise ValueError("Bitte CSV als UTF-8, UTF-16 mit BOM oder Windows-1252 speichern.")
+    if "\x00" in text:raise ValueError("Ungültige CSV-Zeichenkodierung.")
+    # Excel may prefix a delimiter hint e.g. sep=;
+    text=text.lstrip("\ufeff")
+    hint=re.match(r"^sep=([;,\t])\r?\n",text,re.I)
+    if hint:text=text[hint.end():]
+    candidates=[]
+    for delimiter in ([hint[1]] if hint else [";",",","\t"]):
+        try:
+            reader=csv.reader(io.StringIO(text,newline=""),delimiter=delimiter,strict=True)
+            raw_header=next(reader,[])
+        except csv.Error:continue
+        header=[HEADER_MAP.get(header_key(k)) for k in raw_header]
+        if None not in header and len(header)==len(set(header)) and set(HEADERS)<=set(header)<=set(HEADERS+OPTIONAL):
+            candidates.append((reader,header))
+    if len(candidates)!=1:
+        raise ValueError("CSV benötigt diese Spalten (URL optional): "+", ".join(HEADERS))
+    reader,header=candidates[0]
     rows=[];seen=set()
     try:
-        for i,row in enumerate(reader,2):
-            if None in row or any(v is None for v in row.values()):raise ValueError(f"Zeile {i}: falsche Spaltenzahl.")
+        for i,values in enumerate(reader,2):
+            if not values or all(not v.strip() for v in values):continue
+            if len(values)!=len(header):raise ValueError(f"Zeile {i}: falsche Spaltenzahl.")
+            row=dict(zip(header,values))
             name,sku,price,desc,info=(row[k].strip() for k in HEADERS)
-            if not name or len(name)>120 or not sku or len(sku)>40 or len(desc)>1200 or len(info)>1200:
+            url=row.get("URL","").strip()
+            if not name or len(name)>120 or not sku or len(sku)>40 or len(desc)>MAX_TEXT or len(info)>MAX_TEXT or len(url)>2048:
                 raise ValueError(f"Zeile {i}: ungültiger Produktname, Artikelnummer oder Text.")
             key=sku.casefold()
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*",sku):raise ValueError(f"Zeile {i}: ungültige Artikelnummer.")
             if key in seen:raise ValueError(f"Zeile {i}: doppelte Artikelnummer.")
             seen.add(key)
-            price=price.removesuffix("€").strip().replace(",",".")
-            if not re.fullmatch(r"[0-9]{1,7}(?:\.[0-9]{1,2})?",price):
-                raise ValueError(f"Zeile {i}: Preis als Eurobetrag mit maximal zwei Nachkommastellen angeben.")
-            rows.append(dict(sku=sku,name=name,price_cents=int(Decimal(price)*100),description=desc,additional_info=info))
+            if url:
+                from urllib.parse import urlsplit
+                try:
+                    parsed=urlsplit(url)
+                    if parsed.scheme not in {"http","https"} or not parsed.hostname or parsed.username or parsed.password or any(ch.isspace() for ch in url):raise ValueError()
+                except ValueError:raise ValueError(f"Zeile {i}: ungültige Produkt-URL.")
+            try:gross,net=parse_price(price)
+            except ValueError as exc:raise ValueError(f"Zeile {i}: {exc}") from exc
+            rows.append(dict(sku=sku,name=name,price_cents=gross,net_price_cents=net,description=desc,additional_info=info,url=url))
             if len(rows)>5000:raise ValueError("Maximal 5000 Produkte je Sortiment.")
     except csv.Error:raise ValueError("Ungültiges CSV-Format.")
     if not rows:raise ValueError("Das Sortiment ist leer.")
@@ -44,7 +109,7 @@ def all_products(c):
 def overwrite(c,rows):
     c.execute("DELETE FROM products")
     for p in rows:
-        c.execute("INSERT INTO products VALUES (?,?,?,?,?)",(p["sku"],p["name"],p["price_cents"],p["description"],p["additional_info"]))
+        c.execute("INSERT INTO products (sku,name,price_cents,description,additional_info,net_price_cents,url) VALUES (?,?,?,?,?,?,?)",(p["sku"],p["name"],p["price_cents"],p["description"],p["additional_info"],p["net_price_cents"],p["url"]))
 
 def order_rows(c,tid):
     orders=c.all("SELECT * FROM orders WHERE tenant_id=? ORDER BY created DESC,id DESC LIMIT 1000",(tid,))

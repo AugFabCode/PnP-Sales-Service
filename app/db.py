@@ -88,6 +88,7 @@ class DB:
                 if statement.strip():c.execute(statement)
             c.execute("INSERT INTO tenant_identity VALUES (?) ON CONFLICT(id) DO NOTHING",(tid,))
             c.assert_owner(tid)
+            upgrade_catalog(c)
         return target
 
     @contextmanager
@@ -107,6 +108,23 @@ class DB:
             if self.pg:c.execute("SELECT pg_advisory_xact_lock(726094)")
             for statement in SCHEMA.split(";"):
                 if statement.strip():c.execute(statement)
+            # Upgrade only already provisioned businesses and verify DB ownership.
+            # Registry then tenant lock matches normal business transaction order.
+            for tenant in c.all("SELECT id FROM tenants WHERE storage_version=1"):
+                with self.business(tenant["id"]).tx(True) as business:
+                    business.assert_owner(tenant["id"])
+                    if business.pg:business.one("SELECT id FROM business_lock WHERE id=1 FOR UPDATE")
+                    upgrade_catalog(business)
+
+def upgrade_catalog(c):
+    definitions={"net_price_cents":"INTEGER CHECK(net_price_cents>=0)","url":"TEXT NOT NULL DEFAULT ''"}
+    if c.pg:
+        for column,definition in definitions.items():
+            c.execute(f"ALTER TABLE products ADD COLUMN IF NOT EXISTS {column} {definition}")
+    else:
+        existing={row["name"] for row in c.all("PRAGMA table_info(products)")}
+        for column,definition in definitions.items():
+            if column not in existing:c.execute(f"ALTER TABLE products ADD COLUMN {column} {definition}")
 
 class Conn:
     def __init__(self, con, pg):
@@ -143,7 +161,8 @@ CREATE TABLE IF NOT EXISTS calls (
  started BIGINT NOT NULL, updated BIGINT NOT NULL, closed INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS products (
  sku TEXT PRIMARY KEY, name TEXT NOT NULL, price_cents INTEGER NOT NULL CHECK(price_cents>=0),
- description TEXT NOT NULL, additional_info TEXT NOT NULL);
+ description TEXT NOT NULL, additional_info TEXT NOT NULL,
+ net_price_cents INTEGER CHECK(net_price_cents>=0), url TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS orders (
  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenant_identity(id),
  call_id TEXT REFERENCES calls(id), customer_name TEXT NOT NULL, address TEXT NOT NULL,

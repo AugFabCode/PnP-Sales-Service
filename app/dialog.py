@@ -11,7 +11,7 @@ def norm(s):
 YES={"ja","ja bitte","ja gerne","gerne"}
 NO={"nein","nein danke","keine weiteren","das war alles"}
 CONFIRM={"bestellung bestätigen","bestellung bestaetigen","verbindlich bestellen","ja bestellung bestätigen"}
-INFO=re.compile(r"\b((?:produkt)?beschreibung|(?:produkt|zusatz)?informationen?|details|preis|kostet|kosten|teuer|was ist|was enthält|erzählen|vorlesen)\b")
+INFO=re.compile(r"\b((?:produkt)?beschreibung|(?:produkt|zusatz)?informationen?|details|preis|nettopreis|bruttopreis|netto|brutto|mwst|kostet|kosten|teuer|was ist|was enthält|erzählen|vorlesen)\b")
 NUMBERS={"ein":1,"eins":1,"eine":1,"einen":1,"zwei":2,"drei":3,"vier":4,"fünf":5,"sechs":6,"sieben":7,"acht":8,"neun":9,"zehn":10,"elf":11,"zwölf":12}
 
 def is_farewell(message):
@@ -19,7 +19,7 @@ def is_farewell(message):
     return bool(not message.rstrip().endswith("?") and (n in {"auf wiedersehen","auf wiederhören","tschüss","ciao","ich habe mich verwählt","gespräch beenden"} or re.search(r"\b(?:ich habe mich verwählt|ich hab mich verwählt|falsch verbunden)\b",n) or re.search(r"(?:[.!;,]\s*|\bdanke\s+)(?:auf wiedersehen|auf wiederhören|tschüss)[.!]*$",message.casefold())))
 
 def start_state():
-    return {"turn":0,"last_reply":"","stage":"product","cart":[],"selected":None,"last_product":None,"customer_name":"","address":"","notes":"","notes_decided":False}
+    return {"turn":0,"last_reply":"","stage":"product","cart":[],"selected":None,"last_product":None,"customer_name":"","address":"","notes":"","notes_decided":False,"info_remainder":""}
 
 def match_products(message,products):
     t=norm(message)
@@ -66,8 +66,26 @@ def add_item(s,p,n):
     s["stage"]="more"
     return f'{n} Stück {p["name"]} vorgemerkt. Möchten Sie noch ein weiteres Produkt bestellen?'
 
+def price_label(product):
+    return money(product["price_cents"])+(" inklusive MwSt." if product.get("net_price_cents") is not None else "")
+
+def read_information(s,text):
+    # Keep every data character in the catalog. Deliver long texts in chunks
+    # safely below the existing OGA TTS limit rather than silently truncating.
+    if len(text)<=1800:
+        s["info_remainder"]=""
+        suffix=" Wie viele Stück möchten Sie bestellen?" if s["stage"]=="quantity" else " Sie können dieses Produkt bestellen oder ein anderes Produkt nennen."
+        return text+suffix
+    boundary=text.rfind(" ",0,1800)
+    if boundary<500:boundary=1800
+    s["info_remainder"]=text[boundary:].lstrip()
+    return text[:boundary]+" … Sagen Sie weiterlesen für den nächsten Abschnitt."
+
 def respond(c,tenant,call,s,message,model_faq=None):
     raw=message.strip();t=norm(raw);stage=s["stage"]
+    if t in {"weiterlesen","weiter lesen","bitte weiterlesen","bitte weiter lesen","nächster abschnitt"} and s.get("info_remainder"):
+        return read_information(s,s["info_remainder"])
+    s["info_remainder"]=""
     products=all_products(c)
     selected=next((p for p in products if p["sku"]==s["selected"]),None)
     if t in {"bestellung abbrechen","bestellung verwerfen","warenkorb leeren"}:
@@ -129,7 +147,7 @@ def respond(c,tenant,call,s,message,model_faq=None):
     if INFO.search(t):
         last=next((p for p in products if p["sku"]==s.get("last_product")),None)
         # Only an unqualified follow-up may refer to the last product.
-        followup=bool(re.fullmatch(r"(?:(?:bitte|können sie mir|kannst du mir|lesen sie mir|nennen sie mir|ich möchte|ich hätte gerne|gibt es|was sind|wie lautet) )?(?:(?:die|den|eine|mehr|weitere|zusätzliche) )*(?:produktbeschreibung|beschreibung|informationen?|zusatzinformationen?|details|preis)(?: (?:bitte|vorlesen|nennen|wissen|dazu|zu diesem produkt|zu dem produkt|darüber))*",t))
+        followup=bool(re.fullmatch(r"(?:(?:bitte|können sie mir|kannst du mir|lesen sie mir|nennen sie mir|ich möchte|ich hätte gerne|gibt es|was sind|wie lautet) )?(?:(?:die|den|eine|mehr|weitere|zusätzliche) )*(?:produktbeschreibung|beschreibung|informationen?|zusatzinformationen?|details|preis|nettopreis|bruttopreis|netto|brutto|preis ohne mwst|preis mit mwst)(?: (?:bitte|vorlesen|nennen|wissen|dazu|zu diesem produkt|zu dem produkt|darüber))*",t))
         candidates=matched or ([last] if last and followup else [])
         if len(candidates)!=1:return "Zu welchem Produkt möchten Sie Informationen? Bitte nennen Sie Produktname oder Artikelnummer."
         p=candidates[0];s["last_product"]=p["sku"]
@@ -137,10 +155,12 @@ def respond(c,tenant,call,s,message,model_faq=None):
             result=p["additional_info"] or "Keine zusätzlichen Informationen hinterlegt."
         elif re.search(r"beschreibung",t):
             result=p["description"] or "Keine Beschreibung hinterlegt."
-        elif re.search(r"preis|kostet|kosten|teuer",t):
-            result="Der Einzelpreis beträgt "+money(p["price_cents"])+"."
+        elif re.search(r"preis|kostet|kosten|teuer|netto|brutto|mwst",t):
+            if re.search(r"netto|ohne mwst",t):
+                result=("Der Nettopreis beträgt "+money(p["net_price_cents"])+" ohne MwSt." if p.get("net_price_cents") is not None else "Ein separater Nettopreis ist nicht hinterlegt.")
+            else:result="Der Einzelpreis beträgt "+price_label(p).rstrip(".")+"."
         else:result=" ".join(x for x in (p["description"],p["additional_info"]) if x) or "Keine näheren Informationen hinterlegt."
-        return p["name"]+": "+result+(" Wie viele Stück möchten Sie bestellen?" if stage=="quantity" else " Sie können dieses Produkt bestellen oder ein anderes Produkt nennen.")
+        return read_information(s,p["name"]+": "+result)
     if stage=="confirmation":return "Bitte bestätigen oder korrigieren Sie Ihre Bestellung. "+summary(s)
     if stage=="quantity" and selected and (n:=qty(raw)):return add_item(s,selected,n)
     if (stage=="more" and t in NO) or (stage in {"product","more"} and s["cart"] and t in {"zur kasse","fertig","bestellung abschließen"}):
@@ -153,7 +173,7 @@ def respond(c,tenant,call,s,message,model_faq=None):
     if len(matched)==1:
         p=matched[0];s["selected"]=p["sku"];s["last_product"]=p["sku"];s["stage"]="quantity"
         # Deliberately ask quantity rather than confusing numeric SKUs with quantities.
-        return f'{p["name"]}, Artikelnummer {p["sku"]}, Einzelpreis {money(p["price_cents"])}. Wie viele Stück möchten Sie bestellen?'
+        return f'{p["name"]}, Artikelnummer {p["sku"]}, Einzelpreis {price_label(p).rstrip(".")}. Wie viele Stück möchten Sie bestellen?'
     if t in {"bestellen","ich möchte bestellen","eine bestellung","ich möchte eine bestellung aufgeben"}:return "Welches Produkt möchten Sie bestellen? Nennen Sie den Namen oder die Artikelnummer."
     if stage=="quantity":return "Bitte nennen Sie eine Anzahl von 1 bis 100 Stück."
     if stage=="more":return "Bitte nennen Sie ein weiteres Produkt oder antworten Sie Nein, um die Bestellung abzuschließen."
